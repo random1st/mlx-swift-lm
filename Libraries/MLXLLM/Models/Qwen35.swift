@@ -984,14 +984,20 @@ public class Qwen35TextModelInner: Module {
         _ inputs: MLXArray,
         cache: [KVCache?]? = nil,
         applyFinalNorm: Bool,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        layerTaps: [Int]? = nil,
+        capturedLayers: inout [MLXArray]?
     ) -> MLXArray {
-        if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
+        // The fused decode and verify schedules run the step as compiled graphs
+        // and never surface per-layer outputs, so a tap request has to take the
+        // general path. Steps without taps are unaffected.
+        let noTaps = layerTaps?.isEmpty ?? true
+        if applyFinalNorm, inputs.dim(1) == 1, noTaps, let caches = cache,
             let step = decodeStep(inputs, caches)
         {
             return step
         }
-        if applyFinalNorm, let caches = cache,
+        if applyFinalNorm, noTaps, let caches = cache,
             let step = verifyStep(inputs, caches, checkpointAfter: checkpointAfter)
         {
             return step
@@ -1012,6 +1018,16 @@ public class Qwen35TextModelInner: Module {
             createSSMMask(h: hiddenStates, cache: cacheArray?[$0] as? MambaCache)
         }
 
+        // Requested indices are resolved to positions once, so the loop stays a
+        // dictionary lookup rather than a search per layer.
+        var tapSlots: [Int: Int] = [:]
+        if let layerTaps, !layerTaps.isEmpty {
+            for (position, index) in layerTaps.enumerated() where layers.indices.contains(index) {
+                tapSlots[index] = position
+            }
+            capturedLayers = Array(repeating: MLXArray(), count: layerTaps.count)
+        }
+
         for (i, layer) in layers.enumerated() {
             let mask = layer.isLinear ? ssmMask : nil
             let attnMask =
@@ -1020,9 +1036,25 @@ public class Qwen35TextModelInner: Module {
             hiddenStates = layer(
                 hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
                 checkpointAfter: checkpointAfter)
+            if let slot = tapSlots[i] {
+                capturedLayers?[slot] = hiddenStates
+            }
         }
 
         return applyFinalNorm ? norm(hiddenStates) : hiddenStates
+    }
+
+    /// Convenience overload for the callers that do not tap layers.
+    func forward(
+        _ inputs: MLXArray,
+        cache: [KVCache?]? = nil,
+        applyFinalNorm: Bool,
+        checkpointAfter: Int? = nil
+    ) -> MLXArray {
+        var ignored: [MLXArray]? = nil
+        return forward(
+            inputs, cache: cache, applyFinalNorm: applyFinalNorm,
+            checkpointAfter: checkpointAfter, layerTaps: nil, capturedLayers: &ignored)
     }
 
     // MARK: - Whole-step decode schedule
@@ -1334,6 +1366,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
     ) -> LMOutput {
         let emitDrafterState = state?[mtpEmitFlagKey] ?? false
+        let layerTaps = state?[mtpLayerTapIndicesKey]
+        var capturedLayers: [MLXArray]? = nil
         let hiddenStates: MLXArray
         if emitDrafterState {
             // The final norm inside `forward` is the same `norm` applied to
@@ -1341,7 +1375,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             // verification step run through the compiled segments.
             hiddenStates = model.forward(
                 input.tokens, cache: cache, applyFinalNorm: true,
-                checkpointAfter: state?[mtpCacheCheckpointIndexKey])
+                checkpointAfter: state?[mtpCacheCheckpointIndexKey],
+                layerTaps: layerTaps, capturedLayers: &capturedLayers)
         } else {
             hiddenStates = model(input.tokens, cache: cache)
         }
@@ -1364,6 +1399,9 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
 
         var outState = state ?? LMOutput.State()
         outState[mtpLastHiddenStatesKey] = hiddenStates
+        if let capturedLayers {
+            outState[mtpLayerHiddenStatesKey] = capturedLayers
+        }
         outState[mtpSharedKVStatesKey] = qwen35SharedKVState(
             cache: cache, fullAttentionIndex: model.faIdx)
         outState[mtpSharedKVOffsetsKey] = qwen35SharedKVOffsets(
