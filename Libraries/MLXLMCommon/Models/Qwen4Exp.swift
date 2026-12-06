@@ -225,6 +225,11 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
                 throw invalid("ple_layer_ids entry \(id) is not a linear_attention layer (1-based)")
             }
         }
+        guard args.numExpertsPerTok >= 1, args.numExpertsPerTok <= args.numExperts else {
+            throw invalid(
+                "num_experts_per_tok must be between 1 and num_experts (\(args.numExperts)), "
+                    + "got \(args.numExpertsPerTok)")
+        }
         guard args.indexerKVHeads == 1 else {
             throw invalid("indexer_kv_heads must be 1, got \(args.indexerKVHeads)")
         }
@@ -2177,11 +2182,12 @@ extension Qwen4ExpModelInner {
         }
 
         var checkpoint = try checkpoint.mapNames { Self.checkpointName($0, vision: vision) }
-        var weights = qwen4ExpSwitchExperts(
+        var weights = try qwen4ExpSwitchExperts(
             qwen4ExpDecodingFP8(
                 filterLMHeadWeights(
                     from: checkpoint.weights,
-                    tiedWordEmbeddings: configuration.tieWordEmbeddings)))
+                    tiedWordEmbeddings: configuration.tieWordEmbeddings)),
+            expertCount: configuration.numExperts)
 
         for key in weights.keys.sorted() {
             let value = weights[key]!
@@ -2443,8 +2449,11 @@ private func qwen4ExpDequantizedFP8(_ weight: MLXArray, scaleInv: MLXArray) -> M
 }
 
 /// `weights` with the routed experts in the switch layout `(E, out, in)`: transformers' fused
-/// `gate_up_proj` (gate, then up) and `down_proj`, and the experts FP8 checkpoints store one by one.
-private func qwen4ExpSwitchExperts(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+/// `gate_up_proj` (gate, then up) and `down_proj`, and the experts FP8 checkpoints store one by one,
+/// which must be exactly the `expertCount` the configuration names.
+private func qwen4ExpSwitchExperts(_ weights: [String: MLXArray], expertCount: Int) throws
+    -> [String: MLXArray]
+{
     var weights = weights
     var experts = [String: [Int: MLXArray]]()
     for key in weights.keys.sorted() {
@@ -2467,7 +2476,15 @@ private func qwen4ExpSwitchExperts(_ weights: [String: MLXArray]) -> [String: ML
         }
     }
     for (key, parts) in experts {
-        weights[key] = stacked((0 ..< parts.count).map { parts[$0]! })
+        let missing = (0 ..< expertCount).filter { parts[$0] == nil }
+        let extra = parts.keys.filter { $0 >= expertCount }.sorted()
+        guard missing.isEmpty, extra.isEmpty else {
+            throw ModelFactoryError.invalidConfiguration(
+                "qwen4_exp: \(key) has \(parts.count) experts for num_experts \(expertCount)"
+                    + (missing.isEmpty ? "" : ", missing \(missing)")
+                    + (extra.isEmpty ? "" : ", unexpected \(extra)"))
+        }
+        weights[key] = stacked((0 ..< expertCount).compactMap { parts[$0] })
     }
     return weights
 }
@@ -2695,8 +2712,10 @@ package final class Qwen4ExpMTPPredictor: Module {
     }
 
     /// The head's tensors of a checkpoint, under `mtp.`, with its zero-centred norms as `1 + w`
-    /// unless `normsConverted`.
-    package static func prepareCheckpoint(_ checkpoint: ModelCheckpoint, normsConverted: Bool)
+    /// unless `normsConverted`, and its routed experts checked against `expertCount`.
+    package static func prepareCheckpoint(
+        _ checkpoint: ModelCheckpoint, normsConverted: Bool, expertCount: Int
+    )
         throws -> ModelCheckpoint
     {
         var checkpoint = try checkpoint.mapNames { name in
@@ -2706,7 +2725,8 @@ package final class Qwen4ExpMTPPredictor: Module {
             }
             return nil
         }
-        checkpoint.weights = qwen4ExpSwitchExperts(qwen4ExpDecodingFP8(checkpoint.weights))
+        checkpoint.weights = try qwen4ExpSwitchExperts(
+            qwen4ExpDecodingFP8(checkpoint.weights), expertCount: expertCount)
         if !normsConverted {
             for (key, value) in checkpoint.weights where foldedNorms.contains(where: key.hasSuffix)
             {

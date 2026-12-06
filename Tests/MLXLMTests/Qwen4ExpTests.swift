@@ -402,6 +402,53 @@ final class Qwen4ExpTests: XCTestCase {
         assertSame(try model.sanitize(weights: checkpoint), expected, "fp8")
     }
 
+    /// A checkpoint that stores experts one by one must hold exactly the configured `num_experts`:
+    /// a gap, a missing last expert or one too many is an error, not a crash or a silently smaller
+    /// expert table.
+    func testSanitizeRejectsExpertsThatDoNotMatchTheConfiguration() throws {
+        let model = try referenceModel()
+        let weights = flattened(model)
+        let name = try XCTUnwrap(
+            weights.keys.sorted().first { $0.contains(".switch_mlp.gate_proj.weight") })
+        let value = try XCTUnwrap(weights[name])
+        let count = model.configuration.numExperts
+        XCTAssertEqual(value.dim(0), count)
+        let prefix = name.replacingOccurrences(of: ".switch_mlp.gate_proj.weight", with: "")
+
+        func checkpoint(experts: [Int]) -> [String: MLXArray] {
+            var checkpoint = weights
+            checkpoint[name] = nil
+            for e in experts {
+                checkpoint["\(prefix).experts.\(e).gate_proj.weight"] = value[min(e, count - 1)]
+            }
+            return checkpoint
+        }
+        let cases: [(experts: [Int], error: String)] = [
+            (Array(0 ..< count).filter { $0 != 1 }, "missing [1]"),
+            (Array(0 ..< count - 1), "missing [\(count - 1)]"),
+            (Array(0 ... count), "unexpected [\(count)]"),
+        ]
+        for (experts, expected) in cases {
+            XCTAssertThrowsError(try model.sanitize(weights: checkpoint(experts: experts))) {
+                error in
+                XCTAssertTrue("\(error)".contains(expected), "unexpected error: \(error)")
+            }
+        }
+        XCTAssertNoThrow(try model.sanitize(weights: checkpoint(experts: Array(0 ..< count))))
+    }
+
+    func testRejectsMoreExpertsPerTokenThanExperts() throws {
+        XCTAssertThrowsError(
+            try configuration { $0["num_experts_per_tok"] = ($0["num_experts"] as! Int) + 1 })
+        XCTAssertThrowsError(try configuration { $0["num_experts_per_tok"] = 0 })
+        XCTAssertThrowsError(
+            try configuration {
+                $0["num_experts"] = 0
+                $0["num_experts_per_tok"] = 1
+            })
+        XCTAssertNoThrow(try configuration { $0["num_experts_per_tok"] = $0["num_experts"] })
+    }
+
     /// The shared n-gram scale of an oQ checkpoint scales the quantized tables' scales and
     /// biases.
     func testSharedNGramScaleScalesQuantizedTables() throws {
