@@ -49,10 +49,19 @@ extension VLMModelFactory {
         // Only the tower is read from disk, by byte range. The library's loader reads whole
         // shards, which for a 35B MoE put a second 20 GB copy of the language model in
         // memory for the length of the load before it could be dropped.
-        let (tower, metadata) = try readTensors(in: directory) { !$0.hasPrefix("language_model.") }
+        //
+        // The tower is chosen by its own prefix, not as "whatever is not `language_model.`":
+        // a Qwen4 checkpoint stores its language model as `model.*` and `lm_head.*`, and
+        // that test read all 32 GB of it a second time.
+        let (tower, metadata) = try readTensors(in: directory) { name in
+            visionTowerPrefixes.contains { name.hasPrefix($0) }
+        }
         var weights = tower
-        for (key, array) in languageModel.parameters().flattened()
-        where key.hasPrefix("language_model.") {
+        // Qwen 3.5 keeps its text model under `language_model.`; Qwen4 keeps it at the same
+        // `model.*` and `lm_head.*` paths as its vision model does.
+        let resident = languageModel.parameters().flattened()
+        let nested = resident.contains { $0.0.hasPrefix("language_model.") }
+        for (key, array) in resident where !nested || key.hasPrefix("language_model.") {
             weights[key] = array
         }
         weights = try model.sanitize(weights: weights, metadata: metadata)
@@ -88,6 +97,12 @@ extension VLMModelFactory {
     }
 }
 
+/// Where checkpoints keep the vision tower: Qwen 3.5 at `vision_tower.`, Qwen4 at
+/// `model.vision_tower.`, Hugging Face layouts at `visual.` or `model.visual.`.
+private let visionTowerPrefixes = [
+    "vision_tower.", "model.vision_tower.", "visual.", "model.visual.",
+]
+
 /// The tensors of a safetensors checkpoint whose names pass `include`, each read from its
 /// own byte range; the rest of every file is never touched.
 func readTensors(
@@ -101,7 +116,9 @@ func readTensors(
     for file in files {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
-        guard let lengthBytes = try handle.read(upToCount: 8), lengthBytes.count == 8 else { continue }
+        guard let lengthBytes = try handle.read(upToCount: 8), lengthBytes.count == 8 else {
+            continue
+        }
         let headerLength = lengthBytes.withUnsafeBytes { Int($0.loadUnaligned(as: UInt64.self)) }
         guard let headerData = try handle.read(upToCount: headerLength),
             let header = try JSONSerialization.jsonObject(with: headerData) as? [String: Any]
@@ -133,8 +150,11 @@ private func makeArray(_ data: Data, shape: [Int], dtype: String, name: String) 
     case "I32": return MLXArray(data, shape, type: Int32.self)
     case "U8": return MLXArray(data, shape, type: UInt8.self)
     default:
-        throw NSError(domain: "SharedLanguageModelLoad", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "\(name): safetensors dtype \(dtype) is not supported here"
-        ])
+        throw NSError(
+            domain: "SharedLanguageModelLoad", code: 1,
+            userInfo: [
+                NSLocalizedDescriptionKey:
+                    "\(name): safetensors dtype \(dtype) is not supported here"
+            ])
     }
 }
