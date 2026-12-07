@@ -46,6 +46,9 @@ public struct GatedDeltaRoundCapture {
     public let convInput: MLXArray
     /// `kernel - 1`: how many rows the conv window keeps.
     public let convWindow: Int
+    /// Further cache slots of the layer that hold a window over the round, such as the
+    /// short conv and n-gram history of a Qwen4 PLE layer.
+    public let windows: [GatedDeltaRoundWindow]
 
     public init(
         q: MLXArray,
@@ -58,8 +61,10 @@ public struct GatedDeltaRoundCapture {
         state: MLXArray?,
         mask: MLXArray?,
         convInput: MLXArray,
-        convWindow: Int
+        convWindow: Int,
+        windows: [GatedDeltaRoundWindow] = []
     ) {
+        self.windows = windows
         self.q = q
         self.k = k
         self.v = v
@@ -96,6 +101,34 @@ public struct GatedDeltaRoundCapture {
             return MLXArray.zeros([convInput.dim(0), 0, convInput.dim(2)], dtype: convInput.dtype)
         }
         return contiguous(convInput[0..., keep ..< (keep + convWindow), 0...])
+    }
+}
+
+/// A target that lends a block drafter such as DFlash its embedding table and output head,
+/// and answers `mtpLayerTapIndicesKey` and `mtpGatedDeltaCaptureFlagKey` on its state.
+public protocol SpeculativeBlockTarget: LanguageModel {
+    /// Token embeddings, `[B, L] -> [B, L, H]`.
+    func embedTokens(_ ids: MLXArray) -> MLXArray
+    /// The output head over hidden states `[..., H] -> [..., V]`.
+    func vocabularyLogits(_ hidden: MLXArray) -> MLXArray
+}
+
+/// A cache slot whose content after a round is the last `length` rows of `input`, the
+/// slot's state before the round followed by the round's rows.
+public struct GatedDeltaRoundWindow {
+    public let slot: Int
+    public let input: MLXArray
+    public let length: Int
+
+    public init(slot: Int, input: MLXArray, length: Int) {
+        self.slot = slot
+        self.input = input
+        self.length = length
+    }
+
+    /// The slot a committed forward over the first `keep` positions would have left.
+    public func state(keep: Int) -> MLXArray {
+        contiguous(input[0..., keep ..< (keep + length)])
     }
 }
 
@@ -154,6 +187,9 @@ public func rollbackGatedDeltaRound(
 
         recurrent[0] = capture.convState(keep: keep)
         recurrent[1] = capture.recurrentState(keep: keep)
+        for window in capture.windows {
+            recurrent[window.slot] = window.state(keep: keep)
+        }
         // The round advanced the cache by its full width; only `keep` positions
         // were actually consumed.
         recurrent.advance(-(width - keep))

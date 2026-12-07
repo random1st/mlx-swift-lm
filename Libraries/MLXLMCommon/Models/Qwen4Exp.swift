@@ -967,6 +967,18 @@ private final class Qwen4ExpRecurrentCheckpoint {
     }
 }
 
+/// What one layer of a captured speculative round writes, for its rollback (see
+/// ``rollbackGatedDeltaRound(cache:captures:width:keep:)``): the PLE adds the windows of its
+/// slots, and the deltanet appends the whole capture to `sink`.
+private final class Qwen4ExpRoundCapture {
+    let sink: GatedDeltaRoundCaptureSink
+    var windows: [GatedDeltaRoundWindow] = []
+
+    init(sink: GatedDeltaRoundCaptureSink) {
+        self.sink = sink
+    }
+}
+
 /// The last `n` steps of `x`; a right-padded row ends at its length.
 private func keepLast(_ x: MLXArray, n: Int, lengths: MLXArray?) -> MLXArray {
     guard let lengths else {
@@ -1055,11 +1067,11 @@ private final class Qwen4ExpGatedDeltaNet: Module {
 
     func callAsFunction(
         _ x: MLXArray, mask: MLXArray?, cache: ArraysCache?,
-        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil, capture: Qwen4ExpRoundCapture? = nil
     ) -> MLXArray {
         let (out, convState, recurrentState) = forward(
             x, mask: mask, convState: cache?[0], recurrentState: cache?[1],
-            lengths: cache?.currentLengths, checkpoint: checkpoint)
+            lengths: cache?.currentLengths, checkpoint: checkpoint, capture: capture)
         if let cache {
             cache[0] = convState
             cache[1] = recurrentState
@@ -1067,6 +1079,41 @@ private final class Qwen4ExpGatedDeltaNet: Module {
             cache.advance(x.dim(1))
         }
         return out
+    }
+
+    /// The queries, keys and values of the recurrence, from `[conv state ‖ qkv projection]`.
+    private func recurrenceInputs(_ convInput: MLXArray, batch B: Int, length S: Int)
+        -> (q: MLXArray, k: MLXArray, v: MLXArray)
+    {
+        let convOut = silu(conv1d(convInput))
+        let qkv = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+        let q = qkv[0].reshaped(B, S, numKeyHeads, keyHeadDim)
+        let k = qkv[1].reshaped(B, S, numKeyHeads, keyHeadDim)
+        let v = qkv[2].reshaped(B, S, numValueHeads, valueHeadDim)
+
+        // normalize_qk: rmsNorm adds eps to mean(x^2), the reference l2norm to sum(x^2).
+        let invScale = pow(Float(keyHeadDim), -0.5)
+        let qkEps = 1e-6 * invScale * invScale
+        return (
+            MLXArray(invScale * invScale).asType(q.dtype)
+                * MLXFast.rmsNorm(q, weight: .mlxNone, eps: qkEps),
+            MLXArray(invScale).asType(k.dtype) * MLXFast.rmsNorm(k, weight: .mlxNone, eps: qkEps),
+            v
+        )
+    }
+
+    /// The capture of a round the fused kernel ran, from its conv input, its gate inputs and
+    /// the recurrent state before it. The queries, keys and values stay lazy: only a round
+    /// that rolls back evaluates them.
+    func roundCapture(
+        convInput: MLXArray, a: MLXArray, b: MLXArray, state: MLXArray,
+        windows: [GatedDeltaRoundWindow]
+    ) -> GatedDeltaRoundCapture {
+        let (q, k, v) = recurrenceInputs(
+            convInput, batch: convInput.dim(0), length: convInput.dim(1) - (convKernelSize - 1))
+        return GatedDeltaRoundCapture(
+            q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state, mask: nil,
+            convInput: convInput, convWindow: convKernelSize - 1, windows: windows)
     }
 
     /// The states a sequence starts from.
@@ -1081,13 +1128,18 @@ private final class Qwen4ExpGatedDeltaNet: Module {
     /// also the states after its first tokens.
     func forward(
         _ x: MLXArray, mask: MLXArray?, convState: MLXArray?, recurrentState: MLXArray?,
-        lengths: MLXArray?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+        lengths: MLXArray?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil,
+        capture: Qwen4ExpRoundCapture? = nil
     ) -> (MLXArray, MLXArray, MLXArray) {
+        precondition(
+            capture == nil || checkpoint == nil, "a captured round keeps no checkpoint")
         let B = x.dim(0)
         let S = x.dim(1)
         let projections = [inProjQKV, inProjZ, inProjB, inProjA]
         let projected = inputProjection(x, projections) ?? projections.map { $0(x) }
-        // A few tokens run the rest of the step in one kernel.
+        // A few tokens run the rest of the step in one kernel. A captured round rebuilds
+        // the recurrence inputs the kernel keeps to itself, lazily: only a round that rolls
+        // back evaluates them.
         if mask == nil, lengths == nil, !training, let convState, let recurrentState,
             qwen4ExpSupportsGatedDeltaNet(
                 qkv: projected[0], convState: convState, state: recurrentState,
@@ -1106,6 +1158,13 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                 checkpoint.slots[0] = conv
                 checkpoint.slots[1] = recurrent
             }
+            if let capture {
+                capture.sink.append(
+                    roundCapture(
+                        convInput: concatenated([convState, projected[0]], axis: 1),
+                        a: projected[3], b: projected[2], state: recurrentState,
+                        windows: capture.windows))
+            }
             return (outProj(step.y), step.convState, step.state)
         }
 
@@ -1121,20 +1180,7 @@ private final class Qwen4ExpGatedDeltaNet: Module {
         }
         let convInput = concatenated([convState, mixedQKV], axis: 1)
         let newConvState = keepLast(convInput, n: convKernelSize - 1, lengths: lengths)
-        let convOut = silu(conv1d(convInput))
-
-        let qkv = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
-        var q = qkv[0].reshaped(B, S, numKeyHeads, keyHeadDim)
-        var k = qkv[1].reshaped(B, S, numKeyHeads, keyHeadDim)
-        let v = qkv[2].reshaped(B, S, numValueHeads, valueHeadDim)
-
-        // normalize_qk: rmsNorm adds eps to mean(x^2), the reference l2norm to sum(x^2).
-        let invScale = pow(Float(keyHeadDim), -0.5)
-        let qkEps = 1e-6 * invScale * invScale
-        q =
-            MLXArray(invScale * invScale).asType(q.dtype)
-            * MLXFast.rmsNorm(q, weight: .mlxNone, eps: qkEps)
-        k = MLXArray(invScale).asType(k.dtype) * MLXFast.rmsNorm(k, weight: .mlxNone, eps: qkEps)
+        let (q, k, v) = recurrenceInputs(convInput, batch: B, length: S)
 
         let out: MLXArray
         let state: MLXArray
@@ -1158,6 +1204,11 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                 q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
                 state: recurrentState, mask: mask, useKernel: !training)
         }
+        capture?.sink.append(
+            GatedDeltaRoundCapture(
+                q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
+                state: recurrentState, mask: mask, convInput: convInput,
+                convWindow: convKernelSize - 1, windows: capture?.windows ?? []))
         return (outProj(norm(out, gate: z).reshaped(B, S, -1)), newConvState, state)
     }
 }
@@ -1652,7 +1703,8 @@ private final class Qwen4ExpNGramEmbedding: Module {
     }
 
     func callAsFunction(
-        _ ids: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+        _ ids: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil,
+        capture: Qwen4ExpRoundCapture? = nil
     ) -> MLXArray {
         let n = ngramSize
         // Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and the
@@ -1670,6 +1722,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
         if let checkpoint {
             checkpoint.slots[3] = checkpoint.window(history, n: n - 1) ^ eosTokenId
         }
+        capture?.windows.append(.init(slot: 3, input: history ^ eosTokenId, length: n - 1))
 
         if ngramSize >= 2,
             qwen4ExpSupportsNGramEmbedding(ngramEmbedding, headsPerNgram: headsPerNgram)
@@ -1743,7 +1796,8 @@ private final class Qwen4ExpPLELayer: Module {
     }
 
     private func shortConv(
-        _ x: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint?
+        _ x: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint?,
+        capture: Qwen4ExpRoundCapture?
     ) -> MLXArray {
         let n = shortConvStateLength
         let state = cache?[2] ?? MLXArray.zeros([x.dim(0), n, x.dim(-1)], dtype: x.dtype)
@@ -1754,19 +1808,20 @@ private final class Qwen4ExpPLELayer: Module {
         if let checkpoint {
             checkpoint.slots[2] = checkpoint.window(full, n: n)
         }
+        capture?.windows.append(.init(slot: 2, input: full, length: n))
         return silu(conv1d(full))
     }
 
     func callAsFunction(
         _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
-        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil, capture: Qwen4ExpRoundCapture? = nil
     ) -> MLXArray {
         var ids = ids
         if let mask {
             // Padding reads as EOS, like the start of a prompt.
             ids = MLX.where(mask, ids, MLXArray(pleEmbedding.eosTokenId, dtype: ids.dtype))
         }
-        let embedding = pleEmbedding(ids, cache: cache, checkpoint: checkpoint)
+        let embedding = pleEmbedding(ids, cache: cache, checkpoint: checkpoint, capture: capture)
 
         let prefix = Array(hidden.shape.dropLast())
         let key = normKey(keyProj(embedding)).reshaped(prefix + [hc, d])
@@ -1780,7 +1835,8 @@ private final class Qwen4ExpPLELayer: Module {
             gated = MLX.where(mask[.ellipsis, .newAxis], gated, MLXArray(0, dtype: gated.dtype))
         }
 
-        return gated + shortConv(normConv(gated), cache: cache, checkpoint: checkpoint)
+        return gated
+            + shortConv(normConv(gated), cache: cache, checkpoint: checkpoint, capture: capture)
     }
 }
 
@@ -1822,23 +1878,38 @@ private final class Qwen4ExpDecoderLayer: Module {
         cache: KVCache?,
         ids: MLXArray,
         rotary: Qwen4ExpRotary,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        captureSink: GatedDeltaRoundCaptureSink? = nil,
+        tap: ((MLXArray) -> Void)? = nil
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
+        // A tapped layer, or a deltanet in a captured round, takes a trace that hands out
+        // the tap and the capture too. An attention layer has nothing to capture: its
+        // rollback is a trim.
         if h.dim(0) == 1, h.dim(1) <= qwen4ExpKernelRows, convMask == nil {
-            // The PLE keeps its own verify checkpoint, which the layer trace does not.
+            let round = captureSink != nil || tap != nil
+            let checkpointed =
+                (checkpointAfter ?? h.dim(1)) < h.dim(1) && cache is MambaCache
+            // The PLE keeps its own verify checkpoint, which the layer trace does not, and a
+            // round keeps none at all.
             if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil,
-                ple == nil || (checkpointAfter ?? h.dim(1)) >= h.dim(1) || !(cache is MambaCache)
+                !checkpointed || (ple == nil && !round)
             {
-                let h = ple.map { h + $0(h, ids: ids, cache: cache, mask: nil) } ?? h
+                let capture = captureSink.map { Qwen4ExpRoundCapture(sink: $0) }
+                let h =
+                    ple.map { h + $0(h, ids: ids, cache: cache, mask: nil, capture: capture) }
+                    ?? h
+                if round {
+                    return decodeLinearRound(h, cache: cache, capture: capture, tap: tap)
+                }
                 if let out = decodeLinearLayer(h, cache: cache, checkpointAfter: checkpointAfter) {
                     return out
                 }
                 precondition(ple == nil, "a PLE layer decodes without a checkpoint")
             }
             if !isLinear, ple == nil, let cache = cache as? CacheList {
-                return decodeAttentionLayer(h, mask: mask, cache: cache, rotary: rotary)
+                return decodeAttentionLayer(h, mask: mask, cache: cache, rotary: rotary, tap: tap)
             }
         }
         var h = h
@@ -1859,12 +1930,22 @@ private final class Qwen4ExpDecoderLayer: Module {
                 } else {
                     nil
                 }
+            let capture = captureSink.map { Qwen4ExpRoundCapture(sink: $0) }
             if let ple {
-                h = h + ple(h, ids: ids, cache: cache, mask: convMask, checkpoint: checkpoint)
+                h =
+                    h
+                    + ple(
+                        h, ids: ids, cache: cache, mask: convMask, checkpoint: checkpoint,
+                        capture: capture)
             }
+            // A DFlash drafter reads this: the attention-stage input, after the PLE.
             let (x, inject) = attnHyperConnection(h)
+            tap?(x)
             h = attnHyperConnection.injectResidual(
-                h, linearAttn!(x, mask: convMask, cache: cache, checkpoint: checkpoint), inject!)
+                h,
+                linearAttn!(
+                    x, mask: convMask, cache: cache, checkpoint: checkpoint, capture: capture),
+                inject!)
         } else {
             let cache = cache.map { cache -> CacheList in
                 guard let list = cache as? CacheList else {
@@ -1874,6 +1955,7 @@ private final class Qwen4ExpDecoderLayer: Module {
                 return list
             }
             let (x, inject) = attnHyperConnection(h)
+            tap?(x)
             h = attnHyperConnection.injectResidual(
                 h, selfAttn!(x, mask: mask, cache: cache, rotary: rotary), inject!)
         }
@@ -1901,8 +1983,8 @@ private final class Qwen4ExpDecoderLayer: Module {
         let state = fusionState
         if tracedFusionState != state {
             for trace in [
-                compiledLinearLayer, compiledLinearCheckpointLayer, compiledAttentionInput,
-                compiledAttentionOutput,
+                compiledLinearLayer, compiledLinearCheckpointLayer, compiledLinearRoundLayer,
+                compiledAttentionInput, compiledAttentionOutput,
             ] {
                 trace.invalidate()
             }
@@ -1932,6 +2014,25 @@ private final class Qwen4ExpDecoderLayer: Module {
             layer.mlpBlock(arguments[0], injecting: out, inject!), convState, recurrentState,
             checkpoint.slots[0]!,
             checkpoint.slots[1]!,
+        ]
+    }
+
+    /// A step of a speculative round: the attention-stage input a drafter taps comes back
+    /// too, and what a rollback replays the recurrence from - the conv input and the gate
+    /// inputs. The queries, keys and values a capture also holds are left out, so the
+    /// trace drops them.
+    private let compiledLinearRoundLayer = CompiledTrace<Qwen4ExpDecoderLayer>(
+        state: { [$0] + $0.fusedModules }
+    ) { layer, arguments in
+        let (x, inject) = layer.attnHyperConnection(arguments[0])
+        let sink = GatedDeltaRoundCaptureSink()
+        let (out, convState, recurrentState) = layer.linearAttn!.forward(
+            x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil,
+            capture: Qwen4ExpRoundCapture(sink: sink))
+        let capture = sink.captures[0]
+        return [
+            layer.mlpBlock(arguments[0], injecting: out, inject!), convState, recurrentState, x,
+            capture.convInput, capture.a, capture.b,
         ]
     }
 
@@ -1979,12 +2080,37 @@ private final class Qwen4ExpDecoderLayer: Module {
         return out[0]
     }
 
+    /// A few tokens of a speculative round through the compiled linear layer: hands `tap`
+    /// the attention-stage input and appends the round's capture to `capture`.
+    private func decodeLinearRound(
+        _ h: MLXArray, cache: ArraysCache, capture: Qwen4ExpRoundCapture?,
+        tap: ((MLXArray) -> Void)?
+    ) -> MLXArray {
+        validateTraces()
+        let initial = linearAttn!.initialStates(batch: h.dim(0), dtype: h.dtype)
+        let recurrentState = cache[1] ?? initial.recurrent
+        let out = compiledLinearRoundLayer(
+            self, [h, cache[0] ?? initial.conv, recurrentState])
+        tap?(out[3])
+        if let capture {
+            capture.sink.append(
+                linearAttn!.roundCapture(
+                    convInput: out[4], a: out[5], b: out[6], state: recurrentState,
+                    windows: capture.windows))
+        }
+        cache[0] = out[1]
+        cache[1] = out[2]
+        cache.advance(h.dim(1))
+        return out[0]
+    }
+
     private func decodeAttentionLayer(
         _ h: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList,
-        rotary: Qwen4ExpRotary
+        rotary: Qwen4ExpRotary, tap: ((MLXArray) -> Void)? = nil
     ) -> MLXArray {
         validateTraces()
         let input = compiledAttentionInput(self, [h])
+        tap?(input[0])
         let out = selfAttn!(input[0], mask: mask, cache: cache, rotary: rotary)
         return compiledAttentionOutput(self, [h, out, input[1]])[0]
     }
@@ -2065,6 +2191,33 @@ package final class Qwen4ExpModelInner: Module {
         _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
         positions: MLXArray? = nil, checkpointAfter: Int? = nil
     ) -> (mixed: MLXArray, streams: MLXArray) {
+        let out = run(
+            ids, embeddings: embeddings, cache: cache, positions: positions,
+            checkpointAfter: checkpointAfter, layerTaps: [], captureSink: nil)
+        return (out.mixed, out.streams)
+    }
+
+    /// The mixed hidden states and, for a DFlash drafter, the states it reads at
+    /// `layerTaps`, in that order.
+    ///
+    /// Tap `i` is the output of layer `i` as the drafter was trained to read it: the
+    /// attention-stage input of layer `i + 1`, the hyper-connection streams mixed down to
+    /// one row and the PLE added. `captureSink` collects what a speculative round needs to
+    /// roll back its rejected tail (see ``rollbackGatedDeltaRound(cache:captures:width:keep:)``).
+    package func forward(
+        _ ids: MLXArray, cache: [KVCache]?, layerTaps: [Int],
+        captureSink: GatedDeltaRoundCaptureSink?
+    ) -> (mixed: MLXArray, taps: [MLXArray]) {
+        let out = run(
+            ids, embeddings: nil, cache: cache, positions: nil, checkpointAfter: nil,
+            layerTaps: layerTaps, captureSink: captureSink)
+        return (out.mixed, out.taps)
+    }
+
+    private func run(
+        _ ids: MLXArray, embeddings: MLXArray?, cache: [KVCache]?, positions: MLXArray?,
+        checkpointAfter: Int?, layerTaps: [Int], captureSink: GatedDeltaRoundCaptureSink?
+    ) -> (mixed: MLXArray, streams: MLXArray, taps: [MLXArray]) {
         var h = embeddings ?? embedTokens(ids)
 
         // Each kind of layer shares the mask of its first layer.
@@ -2074,13 +2227,25 @@ package final class Qwen4ExpModelInner: Module {
         let convMask = (cache?[firstLinear] as? ArraysCache)?.makeMask(N: h.dim(1))
         let rotary = rotary(positions: positions, batch: h.dim(0), length: h.dim(1), cache: cache)
 
+        // Layer `i + 1` reads what tap `i` asks for.
+        var tapSlots: [Int: Int] = [:]
+        for (slot, index) in layerTaps.enumerated() {
+            precondition(
+                layers.indices.contains(index + 1),
+                "qwen4_exp: tap \(index) needs a layer after it; the model has \(layers.count)")
+            tapSlots[index + 1] = slot
+        }
+        var taps = [MLXArray](repeating: MLXArray(), count: layerTaps.count)
+
         h = tiled(h, repetitions: [1, 1, hc])
         for (i, layer) in layers.enumerated() {
+            let slot = tapSlots[i]
             h = layer(
                 h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
-                checkpointAfter: checkpointAfter)
+                checkpointAfter: checkpointAfter, captureSink: captureSink,
+                tap: slot.map { slot in { taps[slot] = $0 } })
         }
-        return (hyperConnectionMixer(h).mixed, h)
+        return (hyperConnectionMixer(h).mixed, h, taps)
     }
 
     /// The last mixed row of the prompt `ids` `[1, L]` and the streams of every row, which an

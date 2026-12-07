@@ -49,10 +49,26 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         forward(input, cache: cache, state: state, lastTokenOnly: true)
     }
 
-    /// For an MTP drafter, every row's logits and the hyper-connection streams it reads.
+    /// For an MTP drafter, every row's logits and the hyper-connection streams it reads; for
+    /// a DFlash drafter, every row's logits, the tapped layers and the round's captures.
     private func forward(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
     ) -> LMOutput {
+        let layerTaps = state?[mtpLayerTapIndicesKey] ?? []
+        let captureSink =
+            (state?[mtpGatedDeltaCaptureFlagKey] ?? false) ? GatedDeltaRoundCaptureSink() : nil
+        if !layerTaps.isEmpty || captureSink != nil {
+            let (hidden, taps) = model.forward(
+                input.tokens, cache: cache, layerTaps: layerTaps, captureSink: captureSink)
+            var out = state ?? LMOutput.State()
+            if !layerTaps.isEmpty {
+                out[mtpLayerHiddenStatesKey] = taps
+            }
+            if let captureSink {
+                out[mtpGatedDeltaCapturesKey] = captureSink.captures
+            }
+            return LMOutput(logits: logits(hidden), state: out)
+        }
         guard state?[mtpEmitFlagKey] == true else {
             let hidden = model(input.tokens, cache: cache)
             let projection: Module = lmHead ?? model.embedTokens
@@ -137,6 +153,16 @@ extension Qwen4ExpModel: SpeculativeCacheRewindModel {
 
 /// ``Qwen4ExpModel/prepare(_:cache:state:prefill:)`` collects the streams of every prompt chunk for an MTP drafter.
 extension Qwen4ExpModel: MTPChunkedPromptPrefillModel {}
+
+extension Qwen4ExpModel: SpeculativeBlockTarget {
+    public func embedTokens(_ ids: MLXArray) -> MLXArray {
+        model.embedTokens(ids)
+    }
+
+    public func vocabularyLogits(_ hidden: MLXArray) -> MLXArray {
+        logits(hidden)
+    }
+}
 
 extension Qwen4ExpModel: Qwen4ExpMTPTarget {
     package var qwen4ExpModel: Qwen4ExpModelInner { model }
