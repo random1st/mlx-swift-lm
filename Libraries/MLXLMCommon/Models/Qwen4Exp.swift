@@ -1387,11 +1387,50 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
+    /// Puts the router and the shared-expert gate in the layout the fast paths read.
+    ///
+    /// mlx-lm's conversion leaves the router unquantized and quantizes the shared-expert
+    /// gate like the experts; mlx-vlm's - the one most community builds come from - keeps
+    /// both at 8 bits. The router-logits kernel takes a plain weight, and the fused MoE
+    /// decode and the fused shared projection take the gate at the experts' bits, so an
+    /// 8-bit pair sent every MoE layer down the unfused path: an uncensored Qwen4 in that
+    /// layout decoded 65 tok/s where the stock 4-bit ran 96 on the same machine.
+    ///
+    /// A router quantized differently from the experts is dequantized, which keeps its 8-bit
+    /// values; one quantized like them stays as it is, so a model quantized whole decodes
+    /// exactly as before. The gate is re-quantized to the experts' bits from its dequantized
+    /// weight - the precision mlx-lm ships it at - for a 1 x hidden row per layer.
+    private func alignGates() throws {
+        guard let experts = switchMLP.gateProj as? QuantizedSwitchLinear else { return }
+        func differs(_ layer: QuantizedLinear) -> Bool {
+            layer.bits != experts.bits || layer.groupSize != experts.groupSize
+                || layer.mode != experts.mode
+        }
+        if let router = gate as? QuantizedLinear, differs(router) {
+            let weight = dequantized(
+                router.weight, scales: router.scales, biases: router.biases,
+                groupSize: router.groupSize, bits: router.bits, mode: router.mode)
+            try update(
+                modules: ModuleChildren(values: ["gate": .value(Linear(weight: weight))]),
+                verify: [])
+        }
+        guard let shared = sharedExpertGate as? QuantizedLinear, differs(shared) else { return }
+        let weight = dequantized(
+            shared.weight, scales: shared.scales, biases: shared.biases,
+            groupSize: shared.groupSize, bits: shared.bits, mode: shared.mode)
+        let aligned = QuantizedLinear(
+            weight: weight, bias: nil, groupSize: experts.groupSize, bits: experts.bits,
+            mode: experts.mode)
+        try update(
+            modules: ModuleChildren(values: ["shared_expert_gate": .value(aligned)]), verify: [])
+    }
+
     var isFused: Bool { sharedProjection.isReady(sharedProjections) }
     var fusionState: [Bool] { [isFused, router.ready(for: gate) != nil] }
     var fusedModules: [Module] { sharedProjection.modules + router.modules }
 
     func prepareFusedProjection() throws {
+        try alignGates()
         router.prepare(gate)
         try sharedProjection.prepare(sharedProjections) { views in
             try sharedExpert.update(
