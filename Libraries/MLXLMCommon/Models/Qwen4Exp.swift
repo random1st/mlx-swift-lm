@@ -418,6 +418,11 @@ private final class Qwen4ExpFusedProjection {
     /// The fused module, for the state of a compiled trace.
     var modules: [Module] { fused.map { [$0] } ?? [] }
 
+    /// The fused projection while `linears` are still its views.
+    func linear(for linears: [Linear]) -> QuantizedLinear? {
+        isReady(linears) ? fused : nil
+    }
+
     /// The outputs of `linears` for `x`, or `nil` when the fusion does not apply.
     ///
     /// Only for fewer than 6 rows, as in decoding: mlx then runs every projection through
@@ -558,6 +563,21 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
             preconditionFailure("Qwen4ExpIndexerKeyCache has no complete block")
         }
         return pooled[0..., ..<blockCount, 0...]
+    }
+
+    /// The pooled keys `[B, blocks, D]` of the blocks pooled so far, the first `ratio` tokens
+    /// each, or nil before the first pooling.
+    func pooledKeys(ratio: Int) -> MLXArray? {
+        guard let pooled, pooledCount > 0, pooledRatio == ratio else { return nil }
+        return pooled[0..., ..<pooledCount, 0...]
+    }
+
+    /// Take `pooled` `[B, blocks, D]` as every block pooled so far with `ratio`, as the
+    /// Metal decoder pooled them.
+    func setPooled(_ pooled: MLXArray, ratio: Int) {
+        self.pooled = pooled
+        pooledCount = pooled.dim(1)
+        pooledRatio = ratio
     }
 
     override func innerState() -> [MLXArray] {
@@ -839,6 +859,7 @@ private final class Qwen4ExpAttention: Module {
 
     var isFused: Bool { inputProjection.isReady(projections) }
     var fusedModules: [Module] { inputProjection.modules }
+    var fusedInputProjection: QuantizedLinear? { inputProjection.linear(for: projections) }
 
     func prepareFusedProjection() throws {
         try inputProjection.prepare(projections) { views in
@@ -1054,6 +1075,9 @@ private final class Qwen4ExpGatedDeltaNet: Module {
 
     var isFused: Bool { inputProjection.isReady([inProjQKV, inProjZ, inProjB, inProjA]) }
     var fusedModules: [Module] { inputProjection.modules }
+    var fusedInputProjection: QuantizedLinear? {
+        inputProjection.linear(for: [inProjQKV, inProjZ, inProjB, inProjA])
+    }
 
     func prepareFusedProjection() throws {
         try inputProjection.prepare([inProjQKV, inProjZ, inProjB, inProjA]) { views in
@@ -2355,6 +2379,293 @@ package final class Qwen4ExpModelInner: Module {
             }
             return CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache())
         }
+    }
+}
+
+// MARK: - Metal decoder
+
+extension Qwen4ExpModelInner {
+    /// The sizes the Metal decoder runs the layers at, for `dtype` activations.
+    func metalDimensions(dtype: DType) -> Qwen4ExpMetalDimensions? {
+        let args = configuration
+        guard let experts = layers.first?.mlp.switchMLP.gateProj as? QuantizedSwitchLinear else {
+            return nil
+        }
+        return Qwen4ExpMetalDimensions(
+            hidden: args.hiddenSize, streams: hc, lowrank: args.hcLowrank,
+            keyHeads: args.linearNumKeyHeads, valueHeads: args.linearNumValueHeads,
+            keyHeadDim: args.linearKeyHeadDim, valueHeadDim: args.linearValueHeadDim,
+            convKernel: args.linearConvKernelDim, experts: args.numExperts,
+            topK: args.numExpertsPerTok, intermediate: args.moeIntermediateSize,
+            groupSize: experts.groupSize, heads: args.attentionHeads, kvHeads: args.kvHeads,
+            headDim: args.headDim,
+            rotaryDims: Int(Float(args.headDim) * args.partialRotaryFactor),
+            ropeBase: args.ropeTheta, indexerHeads: args.indexerHeads,
+            indexerHeadDim: args.indexerHeadDim, indexerBudget: args.indexerBudget,
+            compressRatio: args.indexerCompressRatio, dtype: dtype)
+    }
+
+    /// Layer `index`'s MoE block as the Metal decoder reads it, or nil when it does not
+    /// decode through the kernels it replays.
+    private func metalMoEBlockWeights(_ index: Int, dtype: DType) -> Qwen4ExpMetalMoEBlockWeights? {
+        let layer = layers[index]
+        guard type(of: layer.mlp.gate) == Linear.self, layer.mlp.gate.bias == nil,
+            layer.mlp.gate.weight.dtype == dtype,
+            type(of: layer.mlp.switchMLP) == SwitchGLU.self,
+            layer.mlp.switchMLP.activationProduct != nil,
+            let experts = Qwen4ExpMoEDecodeWeights(
+                gate: layer.mlp.switchMLP.gateProj, up: layer.mlp.switchMLP.upProj,
+                down: layer.mlp.switchMLP.downProj, sharedGate: layer.mlp.sharedExpert.gateProj,
+                sharedUp: layer.mlp.sharedExpert.upProj,
+                sharedDown: layer.mlp.sharedExpert.downProj,
+                sharedExpertGate: layer.mlp.sharedExpertGate, dtype: dtype),
+            let connection = layer.mlpHyperConnection.metalWeights(dtype: dtype)
+        else { return nil }
+        return Qwen4ExpMetalMoEBlockWeights(
+            connection: connection, router: layer.mlp.gate.weight, experts: experts)
+    }
+
+    /// The weights of linear layer `index` as the Metal decoder reads them, or nil when the
+    /// layer does not decode through the kernels it replays: an unfused input projection, a
+    /// quantized router, a PLE with other tables, or weights in other dtypes or layouts.
+    func metalLinearLayerWeights(_ index: Int, dtype: DType) -> Qwen4ExpMetalLinearLayerWeights? {
+        let layer = layers[index]
+        let ple = layer.ple.flatMap { $0.metalWeights(dtype: dtype) }
+        guard layer.isLinear, layer.ple == nil || ple != nil,
+            let attention = layer.linearAttn,
+            let inProjection = attention.fusedInputProjection,
+            let outProjection = attention.outProj as? QuantizedLinear,
+            type(of: outProjection) == QuantizedLinear.self,
+            attention.norm.sigmoidGate,
+            [attention.aLog, attention.dtBias, attention.norm.weight, attention.conv1d.weight]
+                .allSatisfy({ $0.dtype == dtype }),
+            let mlp = metalMoEBlockWeights(index, dtype: dtype),
+            let attentionConnection = layer.attnHyperConnection.metalWeights(dtype: dtype)
+        else { return nil }
+        return Qwen4ExpMetalLinearLayerWeights(
+            attentionConnection: attentionConnection, inProjection: inProjection,
+            convWeight: attention.conv1d.weight, aLog: attention.aLog, dtBias: attention.dtBias,
+            normWeight: attention.norm.weight, normEps: attention.norm.eps,
+            outProjection: outProjection, mlp: mlp, ple: ple)
+    }
+
+    /// The weights of attention layer `index` as the Metal decoder reads them, or nil when
+    /// the layer does not decode through the kernels it replays: an unfused input
+    /// projection, grouped norms, or weights in other dtypes or layouts.
+    func metalAttentionLayerWeights(_ index: Int, dtype: DType)
+        -> Qwen4ExpMetalAttentionLayerWeights?
+    {
+        let layer = layers[index]
+        guard !layer.isLinear, layer.ple == nil, let attention = layer.selfAttn,
+            let inProjection = attention.fusedInputProjection,
+            let outProjection = attention.oProj as? QuantizedLinear,
+            type(of: outProjection) == QuantizedLinear.self,
+            configuration.indexerKVHeads == 1, configuration.outputGateType == "sigmoid",
+            [
+                attention.qNorm, attention.kNorm, attention.indexer.qLayerNorm,
+                attention.indexer.kLayerNorm,
+            ].allSatisfy({
+                $0.groupSize == nil && $0.weight.dtype == dtype && $0.eps == attention.qNorm.eps
+            }),
+            let mlp = metalMoEBlockWeights(index, dtype: dtype),
+            let attentionConnection = layer.attnHyperConnection.metalWeights(dtype: dtype)
+        else { return nil }
+        return Qwen4ExpMetalAttentionLayerWeights(
+            attentionConnection: attentionConnection, inProjection: inProjection,
+            queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            indexerQueryNorm: attention.indexer.qLayerNorm.weight,
+            indexerKeyNorm: attention.indexer.kLayerNorm.weight, normEps: attention.qNorm.eps,
+            outProjection: outProjection, mlp: mlp)
+    }
+
+    /// The caches of an attention layer as the Metal decoder copies them in: the keys and
+    /// values `[1, kv heads, tokens, head dim]`, the indexer keys `[1, tokens, dim]` and the
+    /// blocks pooled so far; nil for a cache it cannot continue, such as one after an image.
+    func metalAttentionState(_ cache: KVCache) -> (
+        keys: MLXArray, values: MLXArray, indexerKeys: MLXArray, pooled: MLXArray?
+    )? {
+        guard let list = cache as? CacheList, let kv = list[0] as? KVCacheSimple,
+            type(of: kv) == KVCacheSimple.self,
+            let indexer = list[1] as? Qwen4ExpIndexerKeyCache, !indexer.hasPositions
+        else { return nil }
+        let state = kv.state
+        guard state.count == 2, let indexerKeys = indexer.state.first,
+            indexerKeys.dim(1) == state[0].dim(2)
+        else { return nil }
+        return (
+            state[0], state[1], indexerKeys,
+            indexer.pooledKeys(ratio: configuration.indexerCompressRatio)
+        )
+    }
+
+    /// The token embedding, the final mixer and `lmHead` as the Metal decoder reads them, or
+    /// nil for a tied or unquantized head or embedding.
+    func metalHeadWeights(lmHead: Linear?, dtype: DType) -> Qwen4ExpMetalHeadWeights? {
+        guard let embedding = embedTokens as? QuantizedEmbedding,
+            type(of: embedding) == QuantizedEmbedding.self,
+            let lmHead = lmHead as? QuantizedLinear, type(of: lmHead) == QuantizedLinear.self,
+            lmHead.bias == nil, let mixer = hyperConnectionMixer.metalWeights(dtype: dtype)
+        else { return nil }
+        return Qwen4ExpMetalHeadWeights(embedding: embedding, mixer: mixer, lmHead: lmHead)
+    }
+
+    /// The weights of a whole decode step with `lmHead`, every layer in order, in the dtype
+    /// of the token embedding's scales: nil when a layer, the embedding or the head does not
+    /// decode through the Metal decoder's kernels.
+    func metalStepWeights(lmHead: Linear?) -> (
+        dimensions: Qwen4ExpMetalDimensions, layers: [Qwen4ExpMetalLayerWeights],
+        head: Qwen4ExpMetalHeadWeights
+    )? {
+        guard let embedding = embedTokens as? QuantizedEmbedding else { return nil }
+        let dtype = embedding.scales.dtype
+        guard let dimensions = metalDimensions(dtype: dtype),
+            let head = metalHeadWeights(lmHead: lmHead, dtype: dtype)
+        else { return nil }
+        var weights = [Qwen4ExpMetalLayerWeights]()
+        for index in layers.indices {
+            if layers[index].isLinear {
+                guard let layer = metalLinearLayerWeights(index, dtype: dtype) else { return nil }
+                weights.append(.linear(layer))
+            } else {
+                guard let layer = metalAttentionLayerWeights(index, dtype: dtype) else {
+                    return nil
+                }
+                weights.append(.attention(layer))
+            }
+        }
+        return (dimensions, weights, head)
+    }
+
+    /// Copy the caches of `layers`, the layers the decoder runs in that order, into it:
+    /// false, with the decoder untouched, when a cache is one it cannot continue.
+    func metalCopyState(
+        into decoder: Qwen4ExpMetalDecoder, cache: [KVCache], layers indices: [Int]
+    ) -> Bool {
+        var linear = [(Int, [MLXArray])]()
+        var attention = [(Int, (MLXArray, MLXArray, MLXArray, MLXArray?))]()
+        for index in indices {
+            if layers[index].isLinear {
+                guard let arrays = cache[index] as? MambaCache, arrays.currentLengths == nil
+                else { return false }
+                let slots = layers[index].ple == nil ? 2 : 4
+                var state = [MLXArray]()
+                for slot in 0 ..< slots {
+                    guard let array = arrays[slot] else { return false }
+                    state.append(array)
+                }
+                linear.append((linear.count, state))
+            } else {
+                guard let state = metalAttentionState(cache[index]) else { return false }
+                attention.append((attention.count, state))
+            }
+        }
+        for (slot, state) in linear {
+            decoder.setLinearState(slot, conv: state[0], recurrent: state[1])
+            if state.count == 4 {
+                decoder.setPLEState(slot, conv: state[2], context: state[3])
+            }
+        }
+        for (slot, state) in attention {
+            decoder.setAttentionState(
+                slot, keys: state.0, values: state.1, indexerKeys: state.2, pooled: state.3)
+        }
+        return true
+    }
+
+    /// Copy the decoder's state of `layers` back into `cache`, which held the first `start`
+    /// tokens when ``metalCopyState(into:cache:layers:)`` copied it in: the linear layers'
+    /// states, and the keys of the tokens decoded since appended to the attention caches.
+    func metalCopyState(
+        from decoder: Qwen4ExpMetalDecoder, cache: [KVCache], layers indices: [Int], start: Int
+    ) {
+        var linear = 0
+        var attention = 0
+        for index in indices {
+            if layers[index].isLinear {
+                let arrays = cache[index] as! MambaCache
+                let state = decoder.linearState(linear)
+                arrays[0] = state.conv
+                arrays[1] = state.recurrent
+                if layers[index].ple != nil {
+                    let ple = decoder.pleState(linear)
+                    arrays[2] = ple.conv
+                    arrays[3] = ple.context
+                }
+                linear += 1
+            } else {
+                let list = cache[index] as! CacheList
+                let kv = list[0] as! KVCacheSimple
+                let indexer = list[1] as! Qwen4ExpIndexerKeyCache
+                precondition(kv.offset == start && indexer.offset == start)
+                let state = decoder.attentionState(attention, from: start)
+                if state.keys.dim(2) > 0 {
+                    _ = kv.update(keys: state.keys, values: state.values)
+                    _ = indexer.append(state.indexerKeys, positions: nil)
+                }
+                if let pooled = state.pooled {
+                    indexer.setPooled(pooled, ratio: configuration.indexerCompressRatio)
+                }
+                attention += 1
+            }
+        }
+    }
+
+    /// Decoder layer `index` for the streams `[1, 1, hc * hidden]` of one token, as a decode
+    /// step runs it: the reference the Metal decoder is checked against.
+    func decodeLayer(_ index: Int, _ streams: MLXArray, cache: KVCache, token: Int = 0)
+        -> MLXArray
+    {
+        layers[index](
+            streams, mask: .none, convMask: nil, cache: cache,
+            ids: MLXArray([Int32(token)]).reshaped(1, 1), rotary: .cacheOffset)
+    }
+}
+
+extension Qwen4ExpPLELayer {
+    /// The weights the Metal decoder reads, when the n-gram tables run the embedding kernels
+    /// and the projections, norms and conv are the ones it replays.
+    fileprivate func metalWeights(dtype: DType) -> Qwen4ExpMetalPLEWeights? {
+        let embedding = pleEmbedding
+        let norms = [normKey, normQuery, normConv]
+        guard
+            qwen4ExpSupportsNGramEmbedding(
+                embedding.ngramEmbedding, headsPerNgram: embedding.headsPerNgram),
+            let tables = embedding.ngramEmbedding as? [QuantizedEmbedding],
+            tables[0].scales.dtype == dtype,
+            let keyProjection = keyProj as? QuantizedLinear,
+            let valueProjection = valueProj as? QuantizedLinear,
+            type(of: keyProjection) == QuantizedLinear.self,
+            type(of: valueProjection) == QuantizedLinear.self,
+            norms.allSatisfy({
+                $0.groupSize == d && $0.weight.dtype == dtype && $0.eps == normKey.eps
+            }),
+            conv1d.bias == nil, conv1d.stride == 1, conv1d.padding == 0,
+            conv1d.groups == hc * d, conv1d.weight.dtype == dtype,
+            conv1d.weight.shape == [hc * d, conv1d.weight.dim(1), 1],
+            shortConvStateLength == (conv1d.weight.dim(1) - 1) * conv1d.dilation
+        else { return nil }
+        return Qwen4ExpMetalPLEWeights(
+            tables: tables, tableSizes: embedding.headVocabSizes,
+            multipliers: embedding.multipliers, ngramSize: embedding.ngramSize,
+            headsPerNgram: embedding.headsPerNgram, eos: embedding.eosTokenId,
+            keyProjection: keyProjection, valueProjection: valueProjection,
+            keyNorm: normKey.weight, queryNorm: normQuery.weight, convNorm: normConv.weight,
+            normEps: normKey.eps, convWeight: conv1d.weight, dilation: conv1d.dilation)
+    }
+}
+
+extension Qwen4ExpGatedResidual {
+    /// The weights the Metal decoder reads, when the hyper-connection decodes through the
+    /// split kernels.
+    fileprivate func metalWeights(dtype: DType) -> Qwen4ExpMetalHyperConnectionWeights? {
+        guard blockInjectWeight == nil, hcNorm.weight.dtype == dtype,
+            let down = inputMixWeightDown as? QuantizedLinear,
+            let up = inputMixWeightUp as? QuantizedLinear,
+            type(of: down) == QuantizedLinear.self, type(of: up) == QuantizedLinear.self,
+            down.shape == (lowrank + (useCombine ? hc : 0), hc * d), up.shape == (hc * d, lowrank)
+        else { return nil }
+        return Qwen4ExpMetalHyperConnectionWeights(
+            normWeight: hcNorm.weight, eps: hcNorm.eps, down: down, up: up)
     }
 }
 

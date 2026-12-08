@@ -57,18 +57,17 @@ private let routerTopKSource = """
     }
     """
 
+/// The fused router top-k kernel, which the Qwen4 Metal decoder compiles too.
+let routerTopKSpec = Qwen4ExpKernelSpec(
+    name: "router_topk_norm",
+    inputNames: ["selection", "values"],
+    outputNames: ["inds", "scores"],
+    source: routerTopKSource
+)
+
 private final class RouterTopKKernel: Sendable {
     static let shared = RouterTopKKernel()
-    let kernel: MLXFast.MLXFastKernel
-
-    private init() {
-        kernel = MLXFast.metalKernel(
-            name: "router_topk_norm",
-            inputNames: ["selection", "values"],
-            outputNames: ["inds", "scores"],
-            source: routerTopKSource
-        )
-    }
+    let kernel = routerTopKSpec.mlxKernel()
 }
 
 /// Metal's threads-per-threadgroup ceiling. The fused router uses one thread

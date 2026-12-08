@@ -8,83 +8,144 @@ import Foundation
 import MLX
 import MLXNN
 
+/// A custom kernel as `MLXFast.metalKernel` takes it. The Metal decoder compiles the same
+/// header and body behind the signature mlx writes for them, so both run the same arithmetic.
+struct Qwen4ExpKernelSpec: Sendable {
+    let name: String
+    let inputNames: [String]
+    let outputNames: [String]
+    let source: String
+    var header: String = ""
+
+    func mlxKernel() -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: name, inputNames: inputNames, outputNames: outputNames, source: source,
+            header: header)
+    }
+}
+
+/// The decode and MoE kernels of Qwen4Exp.
+enum Qwen4ExpKernelSpecs {
+    private static let downInputs = ["h", "norm_weight", "w", "scales", "biases", "eps"]
+    private static let combineInputs = ["sorted", "inverse", "logits", "shared_gate", "shared"]
+
+    static let hyperConnectionDownSplit = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_hyper_connection_down_split", inputNames: downInputs,
+        outputNames: ["normed", "down"], source: hyperConnectionDownSplitSource(injecting: false),
+        header: mlxOperationsHeader)
+    static let hyperConnectionInjectDown = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_hyper_connection_inject_down", inputNames: downInputs + ["y", "inject"],
+        outputNames: ["normed", "down", "hyper"],
+        source: hyperConnectionDownSplitSource(injecting: true), header: mlxOperationsHeader)
+    static let hyperConnectionUpSplit = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_hyper_connection_up_split",
+        inputNames: ["down", "normed", "w", "scales", "biases"], outputNames: ["mixed"],
+        source: hyperConnectionUpSplitSource, header: mlxOperationsHeader)
+    static let router = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_router", inputNames: ["x", "w"], outputNames: ["logits"],
+        source: routerSource)
+    static let gatedDeltaNet = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_gated_delta_net",
+        inputNames: [
+            "qkv", "z", "b", "a", "conv_state", "conv_w", "a_log", "dt_bias", "state_in",
+            "norm_w", "scales", "params",
+        ],
+        outputNames: [
+            "y", "new_conv_state", "state_out", "checkpoint_conv_state", "checkpoint_state",
+        ],
+        source: gatedDeltaNetSource, header: mlxOperationsHeader)
+    static let moeCombine = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_moe_combine", inputNames: combineInputs, outputNames: ["out"],
+        source: moeCombineSource + moeCombineStore, header: mlxOperationsHeader)
+    static let moeCombineInject = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_moe_combine_inject", inputNames: combineInputs + ["hyper", "inject"],
+        outputNames: ["out"], source: moeCombineSource + moeCombineInjectStore,
+        header: mlxOperationsHeader)
+    static let moeExpertsUp = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_moe_experts_up",
+        inputNames: [
+            "x", "idx", "gw", "gs", "gb", "uw", "us", "ub", "shw", "shs", "shb", "suw", "sus",
+            "sub", "sgw", "sgs", "sgb",
+        ],
+        outputNames: ["act", "shared_gate"], source: moeExpertsUpSource,
+        header: mlxOperationsHeader)
+    static let moeExpertsDown = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_moe_experts_down",
+        inputNames: [
+            "act", "shared_gate", "idx", "logits", "dw", "ds", "db", "sdw", "sds", "sdb", "hyper",
+            "inject",
+        ],
+        outputNames: ["out"], source: moeExpertsDownSource, header: mlxOperationsHeader)
+    /// mlx's affine 4-bit qmv_fast of one row (kernels/quantized.h, as quantized.cpp runs it
+    /// for K % 512 == 0): two simdgroups of four rows a threadgroup, 16 values a lane of every
+    /// 512; the rows of a last partial simdgroup past N reuse the last row's weights and are not
+    /// stored. Run as (32, 2 * ceil(N / 8)) threads in threadgroups of (32, 2).
+    static let qmv = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_qmv", inputNames: ["w", "scales", "biases", "x"], outputNames: ["y"],
+        source: """
+            constexpr int V = 16;
+            constexpr int BLOCK = V * 32;
+            constexpr bool PARTIAL = N % 8 != 0;
+            constexpr int IN_W = K / 2;
+            constexpr int IN_G = K / GS;
+            uint lane = thread_index_in_simdgroup;
+            uint sg = simdgroup_index_in_threadgroup;
+            int out_row = threadgroup_position_in_grid.y * 8 + sg * 4;
+            int last_row = 3;
+            if (PARTIAL) {
+                if (out_row >= N) return;
+                last_row = min(last_row, N - 1 - out_row);
+            }
+            const device uint8_t* ws = (const device uint8_t*)w + out_row * IN_W + lane * 8;
+            const device T* sl = scales + out_row * IN_G + lane / (GS / V);
+            const device T* bl = biases + out_row * IN_G + lane / (GS / V);
+            const device T* xl = x + lane * V;
+            thread float x_thread[V];
+            float result[4] = {0, 0, 0, 0};
+            for (int k = 0; k < K; k += BLOCK) {
+                float sum = load_vector4_from<T, V>(xl, x_thread);
+                for (int row = 0; row < 4; row++) {
+                    int src = PARTIAL ? min(row, last_row) : row;
+                    result[row] += qdot4<V>(
+                        ws + src * IN_W, x_thread, float(sl[src * IN_G]), float(bl[src * IN_G]),
+                        sum);
+                }
+                ws += BLOCK / 2;
+                sl += BLOCK / GS;
+                bl += BLOCK / GS;
+                xl += BLOCK;
+            }
+            for (int row = 0; row < 4; row++) {
+                result[row] = simd_sum(result[row]);
+                if (lane == 0 && row <= last_row) y[out_row + row] = static_cast<T>(result[row]);
+            }
+            """, header: mlxOperationsHeader)
+    private static let ngramTables = (0 ..< ngramKernelHeads).flatMap {
+        ["w\($0)", "s\($0)", "b\($0)"]
+    }
+    static let ngramEmbeddingFirst = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_ngram_embedding_first", inputNames: ["history", "hash"] + ngramTables,
+        outputNames: ["out"], source: ngramEmbeddingSource(copiesPrevious: false))
+    static let ngramEmbeddingNext = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_ngram_embedding_next",
+        inputNames: ["history", "hash"] + ngramTables + ["previous"], outputNames: ["out"],
+        source: ngramEmbeddingSource(copiesPrevious: true))
+}
+
 private final class Qwen4ExpKernels: Sendable {
     static let shared = Qwen4ExpKernels()
 
-    let hyperConnectionDownSplit: MLXFast.MLXFastKernel
-    let hyperConnectionUpSplit: MLXFast.MLXFastKernel
-    let hyperConnectionInjectDown: MLXFast.MLXFastKernel
-    let router: MLXFast.MLXFastKernel
-    let gatedDeltaNet: MLXFast.MLXFastKernel
-    let moeCombine: MLXFast.MLXFastKernel
-    let moeCombineInject: MLXFast.MLXFastKernel
-    let ngramEmbeddingFirst: MLXFast.MLXFastKernel
-    let moeExpertsUp: MLXFast.MLXFastKernel
-    let moeExpertsDown: MLXFast.MLXFastKernel
-    let ngramEmbeddingNext: MLXFast.MLXFastKernel
-
-    private init() {
-        let downInputs = ["h", "norm_weight", "w", "scales", "biases", "eps"]
-        let upInputs = ["down", "normed", "w", "scales", "biases"]
-        hyperConnectionDownSplit = MLXFast.metalKernel(
-            name: "qwen4_exp_hyper_connection_down_split", inputNames: downInputs,
-            outputNames: ["normed", "down"],
-            source: hyperConnectionDownSplitSource(injecting: false), header: mlxOperationsHeader)
-        hyperConnectionInjectDown = MLXFast.metalKernel(
-            name: "qwen4_exp_hyper_connection_inject_down",
-            inputNames: downInputs + ["y", "inject"],
-            outputNames: ["normed", "down", "hyper"],
-            source: hyperConnectionDownSplitSource(injecting: true), header: mlxOperationsHeader)
-        hyperConnectionUpSplit = MLXFast.metalKernel(
-            name: "qwen4_exp_hyper_connection_up_split", inputNames: upInputs,
-            outputNames: ["mixed"], source: hyperConnectionUpSplitSource,
-            header: mlxOperationsHeader)
-        router = MLXFast.metalKernel(
-            name: "qwen4_exp_router", inputNames: ["x", "w"], outputNames: ["logits"],
-            source: routerSource)
-        gatedDeltaNet = MLXFast.metalKernel(
-            name: "qwen4_exp_gated_delta_net",
-            inputNames: [
-                "qkv", "z", "b", "a", "conv_state", "conv_w", "a_log", "dt_bias", "state_in",
-                "norm_w", "scales", "params",
-            ],
-            outputNames: [
-                "y", "new_conv_state", "state_out", "checkpoint_conv_state", "checkpoint_state",
-            ],
-            source: gatedDeltaNetSource,
-            header: mlxOperationsHeader)
-        let combine = ["sorted", "inverse", "logits", "shared_gate", "shared"]
-        moeCombine = MLXFast.metalKernel(
-            name: "qwen4_exp_moe_combine", inputNames: combine, outputNames: ["out"],
-            source: moeCombineSource + moeCombineStore, header: mlxOperationsHeader)
-        moeCombineInject = MLXFast.metalKernel(
-            name: "qwen4_exp_moe_combine_inject", inputNames: combine + ["hyper", "inject"],
-            outputNames: ["out"], source: moeCombineSource + moeCombineInjectStore,
-            header: mlxOperationsHeader)
-        moeExpertsUp = MLXFast.metalKernel(
-            name: "qwen4_exp_moe_experts_up",
-            inputNames: [
-                "x", "idx", "gw", "gs", "gb", "uw", "us", "ub", "shw", "shs", "shb", "suw", "sus",
-                "sub", "sgw", "sgs", "sgb",
-            ],
-            outputNames: ["act", "shared_gate"], source: moeExpertsUpSource,
-            header: mlxOperationsHeader)
-        moeExpertsDown = MLXFast.metalKernel(
-            name: "qwen4_exp_moe_experts_down",
-            inputNames: [
-                "act", "shared_gate", "idx", "logits", "dw", "ds", "db", "sdw", "sds", "sdb",
-                "hyper", "inject",
-            ],
-            outputNames: ["out"], source: moeExpertsDownSource, header: mlxOperationsHeader)
-        let tables = (0 ..< ngramKernelHeads).flatMap { ["w\($0)", "s\($0)", "b\($0)"] }
-        ngramEmbeddingFirst = MLXFast.metalKernel(
-            name: "qwen4_exp_ngram_embedding_first", inputNames: ["history", "hash"] + tables,
-            outputNames: ["out"], source: ngramEmbeddingSource(copiesPrevious: false))
-        ngramEmbeddingNext = MLXFast.metalKernel(
-            name: "qwen4_exp_ngram_embedding_next",
-            inputNames: ["history", "hash"] + tables + ["previous"], outputNames: ["out"],
-            source: ngramEmbeddingSource(copiesPrevious: true))
-    }
+    let hyperConnectionDownSplit = Qwen4ExpKernelSpecs.hyperConnectionDownSplit.mlxKernel()
+    let hyperConnectionUpSplit = Qwen4ExpKernelSpecs.hyperConnectionUpSplit.mlxKernel()
+    let hyperConnectionInjectDown = Qwen4ExpKernelSpecs.hyperConnectionInjectDown.mlxKernel()
+    let router = Qwen4ExpKernelSpecs.router.mlxKernel()
+    let gatedDeltaNet = Qwen4ExpKernelSpecs.gatedDeltaNet.mlxKernel()
+    let moeCombine = Qwen4ExpKernelSpecs.moeCombine.mlxKernel()
+    let moeCombineInject = Qwen4ExpKernelSpecs.moeCombineInject.mlxKernel()
+    let ngramEmbeddingFirst = Qwen4ExpKernelSpecs.ngramEmbeddingFirst.mlxKernel()
+    let moeExpertsUp = Qwen4ExpKernelSpecs.moeExpertsUp.mlxKernel()
+    let moeExpertsDown = Qwen4ExpKernelSpecs.moeExpertsDown.mlxKernel()
+    let ngramEmbeddingNext = Qwen4ExpKernelSpecs.ngramEmbeddingNext.mlxKernel()
 }
 
 /// mlx's `Sigmoid` and `LogAddExp` (kernels/unary_ops.h, binary_ops.h), and its 4-bit
@@ -268,8 +329,12 @@ private func hyperConnectionDownSplitSource(injecting: Bool) -> String {
                 if (lane == 0) inv_rms[sg] = metal::precise::rsqrt(acc / D + eps[0]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tg == 0) {
-                for (int k = tid; k < HC; k += 1024) {
+            // The normed streams, a slice each threadgroup.
+            {
+                constexpr int TGS = (N + RPT - 1) / RPT;
+                constexpr int PER = (HC + TGS - 1) / TGS;
+                int end = min(HC, int(tg + 1) * PER);
+                for (int k = tg * PER + tid; k < end; k += 1024) {
                     #pragma clang fp contract(off)
                     T hk = HV(k);
                     \(injecting ? "hyper[k] = hk;" : "")
@@ -515,8 +580,21 @@ private let gatedDeltaNetSource = """
             const device float* is = state_in + (h * DV + sg + 32 * i) * DK;
             for (int n = 0; n < NPT; ++n) state[i][n] = is[NPT * lane + n];
         }
+        // What the phases after the barriers read from memory, loaded before them.
+        T dt_bias_h = dt_bias[h];
+        T a_log_h = a_log[h];
+        T nw[DV / 32];
+        if (sg == 0) {
+            for (int i = 0; i < DV / 32; i++) nw[i] = norm_w[lane * (DV / 32) + i];
+        }
 
         for (int t = 0; t < S; t++) {
+            T a_t = a[t * HV + h];
+            T b_t = b[t * HV + h];
+            T zt[DV / 32];
+            if (sg == 0) {
+                for (int i = 0; i < DV / 32; i++) zt[i] = z[(t * HV + h) * DV + lane * (DV / 32) + i];
+            }
             // The conv over the window of token t (mlx's depthwise_conv_1d), then silu.
             if (channel) {
                 float acc = 0.0;
@@ -550,11 +628,10 @@ private let gatedDeltaNetSource = """
                         static_cast<float>(scale * static_cast<T>(xs[i] * inv));
                 }
             } else if (sg == 2 && lane == 0) {
-                T sp = mlx_logaddexp(
-                    static_cast<T>(a[t * HV + h] + dt_bias[h]), static_cast<T>(0));
+                T sp = mlx_logaddexp(static_cast<T>(a_t + dt_bias_h), static_cast<T>(0));
                 gb[0] = metal::precise::exp(
-                    -metal::precise::exp(static_cast<float>(a_log[h])) * static_cast<float>(sp));
-                gb[1] = static_cast<float>(mlx_sigmoid(b[t * HV + h]));
+                    -metal::precise::exp(static_cast<float>(a_log_h)) * static_cast<float>(sp));
+                gb[1] = static_cast<float>(mlx_sigmoid(b_t));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -597,8 +674,8 @@ private let gatedDeltaNetSource = """
                     simd_sum(lane == 0 ? acc : 0.0f) / DV + params[1]);
                 for (int i = 0; i < DV / 32; i++) {
                     int r = lane * (DV / 32) + i;
-                    T o = norm_w[r] * static_cast<T>(static_cast<float>(yt[r]) * inv);
-                    float zg = mlx_sigmoid(static_cast<float>(z[(t * HV + h) * DV + r]));
+                    T o = nw[i] * static_cast<T>(static_cast<float>(yt[r]) * inv);
+                    float zg = mlx_sigmoid(static_cast<float>(zt[i]));
                     y[(t * HV + h) * DV + r] = static_cast<T>(static_cast<float>(o) * zg);
                 }
             }
@@ -804,7 +881,7 @@ func qwen4ExpMoECombine(
 // MARK: - N-gram embedding
 
 /// The hash heads one kernel reads; a kernel takes at most 31 buffers, 3 per head.
-private let ngramKernelHeads = 8
+let ngramKernelHeads = 8
 
 /// The heads of one n-gram order: the hash of the order's n-gram (mlx's int64 ops), then
 /// row `hash % size` of each head's 4-bit table, as mlx's gather and `affine_dequantize`.
@@ -973,6 +1050,7 @@ private let moeExpertsUpSource = """
         constexpr int RW = D / 2;
         constexpr int RG = D / GS;
         float g0 = 0, g1 = 0, u0 = 0, u1 = 0;
+        #pragma unroll
         for (int k = 0; k < D; k += BLOCK) {
             float sum = load_vector4_from<T, V>(x + k + lane * V, x_thread);
             int g = (k + lane * V) / GS;
@@ -1201,25 +1279,25 @@ func qwen4ExpMoEDecode(
 
 // MARK: - QSA decode
 
+extension Qwen4ExpKernelSpecs {
+    static let qsaScores = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_qsa_block_scores", inputNames: ["q", "keys", "params"],
+        outputNames: ["scores"], source: qsaScoresSource)
+    static let qsaPartials = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_qsa_decode_partials",
+        inputNames: ["q", "k", "v", "top", "params", "scale"],
+        outputNames: ["pm", "pl", "po"], source: qsaPartialsSource)
+    static let qsaReduce = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_qsa_decode_reduce", inputNames: ["pm", "pl", "po"],
+        outputNames: ["out"], source: qsaReduceSource)
+}
+
 private final class Qwen4ExpQSAKernels: Sendable {
     static let shared = Qwen4ExpQSAKernels()
 
-    let scores: MLXFast.MLXFastKernel
-    let partials: MLXFast.MLXFastKernel
-    let reduce: MLXFast.MLXFastKernel
-
-    private init() {
-        scores = MLXFast.metalKernel(
-            name: "qwen4_exp_qsa_block_scores", inputNames: ["q", "keys", "params"],
-            outputNames: ["scores"], source: qsaScoresSource)
-        partials = MLXFast.metalKernel(
-            name: "qwen4_exp_qsa_decode_partials",
-            inputNames: ["q", "k", "v", "top", "params", "scale"],
-            outputNames: ["pm", "pl", "po"], source: qsaPartialsSource)
-        reduce = MLXFast.metalKernel(
-            name: "qwen4_exp_qsa_decode_reduce", inputNames: ["pm", "pl", "po"],
-            outputNames: ["out"], source: qsaReduceSource)
-    }
+    let scores = Qwen4ExpKernelSpecs.qsaScores.mlxKernel()
+    let partials = Qwen4ExpKernelSpecs.qsaPartials.mlxKernel()
+    let reduce = Qwen4ExpKernelSpecs.qsaReduce.mlxKernel()
 }
 
 /// Per query row and block, the sum over the indexer heads of relu(q . k), over sqrt(DK), in

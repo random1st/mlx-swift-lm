@@ -100,6 +100,7 @@ let package = Package(
         .target(
             name: "MLXLMCommon",
             dependencies: [
+                "MLXMetalPreamble",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXOptimizers", package: "mlx-swift"),
@@ -108,6 +109,13 @@ let package = Package(
             exclude: [
                 "README.md"
             ]
+        ),
+        // mlx's Metal preamble for kernels the Qwen4 Metal decoder compiles itself, so they
+        // compile as mlx compiles its custom kernels.
+        .target(
+            name: "MLXMetalPreamble",
+            path: "Libraries/MLXMetalPreamble",
+            publicHeadersPath: "include"
         ),
         .target(
             name: "MLXEmbedders",
