@@ -64,7 +64,9 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
         }
         let indices = Array(layers.indices)
         if let maxTokens, maxTokens <= 0 { return true }
-        var decoder = try decoder(capacity: held + 1 + (maxTokens ?? replyRoom))
+        // Room for a reply of `replyRoom` tokens, not for the request's whole limit: an agent
+        // asks for 8192 and writes a hundred, and a longer reply grows the decoder below.
+        var decoder = try decoder(capacity: held + 1 + min(maxTokens ?? replyRoom, replyRoom))
         guard model.metalCopyState(into: decoder, cache: cache, layers: indices) else {
             return false
         }
@@ -83,7 +85,7 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
                 inFlight.waitUntilCompleted()
                 let next = decoder.producedToken(at: position)
                 model.metalCopyState(from: decoder, cache: cache, layers: indices, start: start)
-                let room = maxTokens.map { $0 - emitted } ?? 2 * (decoder.capacity - held)
+                let room = maxTokens.map { min($0 - emitted, replyRoom) } ?? 2 * (decoder.capacity - held)
                 decoder = try self.decoder(capacity: position + 2 + room)
                 guard model.metalCopyState(into: decoder, cache: cache, layers: indices) else {
                     preconditionFailure("qwen4_exp metal decoder: its own caches do not copy in")
@@ -112,10 +114,18 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
     }
 
     /// The decoder, built again when it has room for fewer than `capacity` tokens.
-    private func decoder(capacity: Int) throws -> Qwen4ExpMetalDecoder {
-        if let decoder, decoder.capacity >= capacity { return decoder }
-        decoder = nil
+    ///
+    /// A decoder is built with twice the room asked for. An agent's context grows by a tool
+    /// result each request, so sizing to the need alone built a new decoder every
+    /// `capacityBlock` tokens of context, and a build is seconds: 4.7 s on an M3 Max, three
+    /// times in an eleven-request task. A spare block only moved the builds; doubling makes
+    /// them as rare as the context doubling. Room is memory, about 110 MB a thousand tokens
+    /// on Qwen4-35B-A3B.
+    private func decoder(capacity needed: Int) throws -> Qwen4ExpMetalDecoder {
+        if let decoder, decoder.capacity >= needed { return decoder }
         let block = capacityBlock
+        let capacity = 2 * needed
+        decoder = nil
         let built = try Qwen4ExpMetalDecoder(
             dimensions: dimensions, layers: layers, head: head,
             capacity: (capacity + block - 1) / block * block)
