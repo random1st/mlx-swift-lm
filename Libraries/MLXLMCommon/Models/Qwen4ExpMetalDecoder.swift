@@ -39,6 +39,26 @@ func qwen4ExpMetalTypeName(_ dtype: DType) -> String {
     }
 }
 
+/// Whether a kernel's body names an identifier, remembered: the signature mlx writes depends
+/// on it, so every dispatch of every layer asks, twice over for the two programs. Searching
+/// the source each time was 97% of the 3.5 s a decoder took to build on Qwen4-35B-A3B.
+private enum Qwen4ExpKernelMentions {
+    static let lock = NSLock()
+    nonisolated(unsafe) static var known = [String: Bool]()
+}
+
+extension Qwen4ExpKernelSpec {
+    func mentions(_ identifier: String) -> Bool {
+        let key = "\(name)\u{0}\(source.utf8.count)\u{0}\(identifier)"
+        Qwen4ExpKernelMentions.lock.lock()
+        defer { Qwen4ExpKernelMentions.lock.unlock() }
+        if let known = Qwen4ExpKernelMentions.known[key] { return known }
+        let found = source.contains(identifier)
+        Qwen4ExpKernelMentions.known[key] = found
+        return found
+    }
+}
+
 /// An input of a custom kernel as mlx passes it: fewer than 8 elements go in the constant
 /// address space, a scalar by reference.
 struct Qwen4ExpKernelInput {
@@ -104,16 +124,16 @@ func qwen4ExpCustomKernelSource(
         )
         index += 1
         if input.rank > 0 {
-            if spec.source.contains(inputName + "_shape") {
+            if spec.mentions(inputName + "_shape") {
                 parameters.append("  const constant int* \(inputName)_shape [[buffer(\(index))]]")
                 index += 1
             }
-            if spec.source.contains(inputName + "_strides") {
+            if spec.mentions(inputName + "_strides") {
                 parameters.append(
                     "  const constant int64_t* \(inputName)_strides [[buffer(\(index))]]")
                 index += 1
             }
-            if spec.source.contains(inputName + "_ndim") {
+            if spec.mentions(inputName + "_ndim") {
                 parameters.append("  const constant int& \(inputName)_ndim [[buffer(\(index))]]")
                 index += 1
             }
@@ -124,7 +144,7 @@ func qwen4ExpCustomKernelSource(
             "  device \(qwen4ExpMetalTypeName(output))* \(outputName) [[buffer(\(index))]]")
         index += 1
     }
-    for (attribute, type) in qwen4ExpMetalAttributes where spec.source.contains(attribute) {
+    for (attribute, type) in qwen4ExpMetalAttributes where spec.mentions(attribute) {
         parameters.append("  \(type) \(attribute) [[\(attribute)]]")
     }
 
@@ -1430,7 +1450,7 @@ final class Qwen4ExpMetalDecoder {
                 offsets.append(0)
             }
             if input.rank > 0 {
-                if spec.source.contains(name + "_shape") {
+                if spec.mentions(name + "_shape") {
                     guard let shape = shapes[name] else {
                         throw Qwen4ExpMetalDecoderError.unsupported(
                             "\(spec.name) needs \(name)'s shape")
@@ -1439,8 +1459,8 @@ final class Qwen4ExpMetalDecoder {
                     buffers.append(nil)
                     offsets.append(0)
                 }
-                guard !spec.source.contains(name + "_strides"),
-                    !spec.source.contains(name + "_ndim")
+                guard !spec.mentions(name + "_strides"),
+                    !spec.mentions(name + "_ndim")
                 else {
                     throw Qwen4ExpMetalDecoderError.unsupported(
                         "\(spec.name) reads \(name)'s strides")
