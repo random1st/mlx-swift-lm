@@ -22,14 +22,16 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
     /// The tokens a decoder holds room for beyond the prompt when the request sets no limit;
     /// a longer reply builds a decoder with twice the room.
     private let replyRoom: Int
+    /// The most room a decoder is given beyond what was asked for.
+    private let spareRoom: Int
 
     /// Nil when `model` is not a Qwen4Exp model, or a layer, the embedding or the head does
     /// not decode through the Metal decoder's kernels.
     public convenience init?(model: any LanguageModel) {
-        self.init(model: model, capacityBlock: 1024, replyRoom: 4096)
+        self.init(model: model, capacityBlock: 1024, replyRoom: 4096, spareRoom: 8192)
     }
 
-    init?(model: any LanguageModel, capacityBlock: Int, replyRoom: Int) {
+    init?(model: any LanguageModel, capacityBlock: Int, replyRoom: Int, spareRoom: Int) {
         guard let target = model as? any Qwen4ExpMTPTarget,
             let weights = target.qwen4ExpModel.metalStepWeights(lmHead: target.qwen4ExpLMHead)
         else { return nil }
@@ -39,6 +41,7 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
         head = weights.head
         self.capacityBlock = capacityBlock
         self.replyRoom = replyRoom
+        self.spareRoom = spareRoom
     }
 
     /// Release the decoder's buffers; the next generation builds it again.
@@ -115,16 +118,17 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
 
     /// The decoder, built again when it has room for fewer than `capacity` tokens.
     ///
-    /// A decoder is built with twice the room asked for. An agent's context grows by a tool
-    /// result each request, so sizing to the need alone built a new decoder every
-    /// `capacityBlock` tokens of context, and a build is seconds: 4.7 s on an M3 Max, three
-    /// times in an eleven-request task. A spare block only moved the builds; doubling makes
-    /// them as rare as the context doubling. Room is memory, about 110 MB a thousand tokens
-    /// on Qwen4-35B-A3B.
+    /// A decoder is built with twice the room asked for, up to `spareRoom` tokens more. An
+    /// agent's context grows by a tool result each request, so sizing to the need alone
+    /// built a new decoder every `capacityBlock` tokens of context, and a build is seconds:
+    /// 4.7 s on an M3 Max, three times in an eleven-request task. A spare block only moved
+    /// the builds. Room is memory, about 110 MB a thousand tokens on Qwen4-35B-A3B, so the
+    /// spare is bounded: doubling without a bound asked for 14 GB at a 60k-token context,
+    /// and a buffer that cannot be allocated fails the request.
     private func decoder(capacity needed: Int) throws -> Qwen4ExpMetalDecoder {
         if let decoder, decoder.capacity >= needed { return decoder }
         let block = capacityBlock
-        let capacity = 2 * needed
+        let capacity = needed + min(needed, spareRoom)
         decoder = nil
         let built = try Qwen4ExpMetalDecoder(
             dimensions: dimensions, layers: layers, head: head,

@@ -238,7 +238,7 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
         // Stopped at the limit, then stopped by the caller after outgrowing a 16-token decoder.
         let limited = try XCTUnwrap(Qwen4ExpMetalGreedyDecoder(model: model))
         let growing = try XCTUnwrap(
-            Qwen4ExpMetalGreedyDecoder(model: model, capacityBlock: 4, replyRoom: 2))
+            Qwen4ExpMetalGreedyDecoder(model: model, capacityBlock: 4, replyRoom: 2, spareRoom: 0))
         for (name, generator, limit) in [
             ("limit", limited, replyLength), ("caller", growing, nil),
         ] as [(String, Qwen4ExpMetalGreedyDecoder, Int?)] {
@@ -247,7 +247,8 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
             XCTAssertTrue(
                 try generator.generate(cache: cache, token: prompt.last!, maxTokens: limit) {
                     tokens.append($0)
-                    return tokens.count < replyLength
+                    // With a limit the generator stops itself; without one the caller does.
+                    return limit != nil || tokens.count < replyLength
                 }, name)
             XCTAssertEqual(tokens, expected, name)
             try Self.assertSameCaches(cache, reference)
