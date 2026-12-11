@@ -902,6 +902,9 @@ final class Qwen4ExpMetalDecoder {
     private var pleHistories = [Int: Qwen4ExpMetalSlice]()
     private var pleConvs = [Int: Qwen4ExpMetalSlice]()
     private let layers: [Qwen4ExpMetalLayerWeights]
+    /// Keeps the buffers the steps bind resident; see ``keepResident(_:)``.
+    private var residency: AnyObject?
+    private var residencyRefresh: DispatchSourceTimer?
 
     /// - Parameter head: when given, a step runs the whole model, from the token to the next
     ///   one; without it, the layers from the streams to the streams.
@@ -919,10 +922,12 @@ final class Qwen4ExpMetalDecoder {
         compiler = Qwen4ExpMetalKernelCompiler.shared(device: device)
         library = try Qwen4ExpMLXLibrary.shared(device: device)
         let d = dimensions
+        var own = [MTLBuffer]()
         func buffer(_ dtype: DType, _ count: Int) throws -> Qwen4ExpMetalSlice {
             guard let slice = device.qwen4ExpBuffer(dtype, count) else {
                 throw Qwen4ExpMetalDecoderError.noDevice
             }
+            own.append(slice.buffer)
             return slice
         }
         hyper = try buffer(d.dtype, d.width)
@@ -1020,6 +1025,54 @@ final class Qwen4ExpMetalDecoder {
             }
             programs.append(program)
         }
+        keepResident(own)
+    }
+
+    /// Ask the system to keep `own`, the decoder's buffers, and the weights its steps bind
+    /// resident for as long as the decoder lives.
+    ///
+    /// Without it the first step after the queue has been idle for about a second waits for
+    /// the system to make them resident again: 300 ms on Qwen4-35B-A3B, once for every
+    /// request that follows a pause - a tool that ran for a second, a user who read the
+    /// answer. mlx's wired limit does not cover it: these are other buffer objects over
+    /// the same pages, and this is another queue.
+    ///
+    /// The request is repeated twice a second: macOS drops residency after the GPU has been
+    /// idle for a few seconds despite a standing request (mlx says the same of its own
+    /// sets), and a set that lost it costs more on the next step than no set at all -
+    /// 780 ms against 430 after four idle seconds.
+    private func keepResident(_ own: [MTLBuffer]) {
+        guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *) else { return }
+        let descriptor = MTLResidencySetDescriptor()
+        descriptor.label = "qwen4_exp decoder"
+        guard let set = try? device.makeResidencySet(descriptor: descriptor) else { return }
+        var seen = Set<ObjectIdentifier>()
+        func add(_ buffer: MTLBuffer?) {
+            guard let buffer, seen.insert(ObjectIdentifier(buffer)).inserted else { return }
+            set.addAllocation(buffer)
+        }
+        own.forEach(add)
+        for program in programs {
+            for step in program.steps {
+                switch step {
+                case .fixed(let dispatch), .side(let dispatch): dispatch.buffers.forEach(add)
+                case .dynamic: break
+                }
+            }
+        }
+        set.commit()
+        set.requestResidency()
+        queue.addResidencySet(set)
+        residency = set
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+        timer.setEventHandler { set.requestResidency() }
+        timer.resume()
+        residencyRefresh = timer
+    }
+
+    deinit {
+        residencyRefresh?.cancel()
     }
 
     /// The dispatches of the next token's step.
