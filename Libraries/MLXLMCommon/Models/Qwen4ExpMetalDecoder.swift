@@ -3147,7 +3147,7 @@ enum Qwen4ExpMetalKernelSpecs {
 
     /// The `KB` blocks of highest score, in the order mlx's stable ascending sort leaves them
     /// at its end: by score, ties by index, one threadgroup. A radix select of the
-    /// threshold, then a bitonic sort of the picks keyed by (score, index).
+    /// threshold, then each pick placed by its rank among the picks keyed by (score, index).
     static let blockTopK = Qwen4ExpKernelSpec(
         name: "qwen4_exp_metal_block_top_k", inputNames: ["scores", "blocks"],
         outputNames: ["top"],
@@ -3226,23 +3226,15 @@ enum Qwen4ExpMetalKernelSpecs {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                for (uint k = 2; k <= KB; k <<= 1) {
-                    for (uint j = k >> 1; j > 0; j >>= 1) {
-                        for (uint i = tid; i < KB; i += threads) {
-                            uint l = i ^ j;
-                            if (l > i) {
-                                ulong a = picks[i];
-                                ulong b = picks[l];
-                                if ((a > b) == ((i & k) == 0)) {
-                                    picks[i] = b;
-                                    picks[l] = a;
-                                }
-                            }
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                    }
+                // A pick's place is the number of picks below it: the keys are distinct, the
+                // index being part of each. A bitonic sort of 512 picks is 45 rounds with a
+                // barrier after each, and the barriers were most of the kernel.
+                for (uint i = tid; i < KB; i += threads) {
+                    ulong a = picks[i];
+                    uint place = 0;
+                    for (uint j = 0; j < KB; j++) place += uint(picks[j] < a);
+                    top[place] = uint(a & 0xffffffffu);
                 }
-                for (uint i = tid; i < KB; i += threads) top[i] = uint(picks[i] & 0xffffffffu);
             """,
         header: """
             // A float's order as an unsigned key: zeros as one, every NaN above +inf, as
