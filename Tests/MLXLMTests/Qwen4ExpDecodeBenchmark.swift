@@ -100,24 +100,24 @@ final class Qwen4ExpDecodeBenchmark: XCTestCase {
         eval(cache)
         XCTAssertTrue(inner.metalCopyState(into: decoder, cache: cache, layers: indices))
         decoder.setToken(token)
-        for _ in 0 ..< 10 { decoder.step() }
+        for _ in 0 ..< 10 { try decoder.step() }
 
         var start = Date()
         var encodeCPU: UInt64 = 0
-        var last: MTLCommandBuffer?
+        var commands = Qwen4ExpMetalCommands()
         for _ in 0 ..< steps {
             let cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-            last = decoder.submit()
+            try commands.enqueue(decoder.submit())
             encodeCPU += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu
         }
-        last?.waitUntilCompleted()
+        try commands.wait()
         let queued = Date().timeIntervalSince(start) * 1000 / Double(steps)
         print(
             String(
                 format: "qwen4-bench: metal encode %.1f us a step on the CPU",
                 Double(encodeCPU) / 1e3 / Double(steps)))
         start = Date()
-        for _ in 0 ..< steps { decoder.step() }
+        for _ in 0 ..< steps { try decoder.step() }
         let waiting = Date().timeIntervalSince(start) * 1000 / Double(steps)
         if ProcessInfo.processInfo.environment["QWEN4_BENCH_PROFILE"] != nil {
             try profile(decoder)

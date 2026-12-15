@@ -6,6 +6,7 @@
 // weight memory and buffers the decoder keeps, so a token only replays them. The kernels are
 // the ones mlx runs, compiled as mlx compiles them, so a step gives mlx's bits.
 
+import Cmlx
 import Foundation
 import MLX
 import MLXMetalPreamble
@@ -192,10 +193,16 @@ private let qwen4ExpMetalAttributes: [(String, String)] = [
     ("threads_per_threadgroup", "uint3"),
 ]
 
-enum Qwen4ExpMetalDecoderError: Error, CustomStringConvertible {
+enum Qwen4ExpMetalDecoderError: LocalizedError, CustomStringConvertible {
     case noDevice
     case compile(String, String)
     case unsupported(String)
+    case commandFailed(MTLCommandBufferStatus)
+    case commandAllocation
+    case concurrentGeneration
+    case invalidToken
+
+    var errorDescription: String? { description }
 
     var description: String {
         switch self {
@@ -203,7 +210,69 @@ enum Qwen4ExpMetalDecoderError: Error, CustomStringConvertible {
         case .compile(let name, let message):
             "qwen4_exp metal decoder: kernel \(name) does not compile: \(message)"
         case .unsupported(let reason): "qwen4_exp metal decoder: unsupported model: \(reason)"
+        case .commandAllocation:
+            "qwen4_exp metal decoder: could not allocate a command buffer or compute encoder"
+        case .concurrentGeneration:
+            "qwen4_exp metal decoder: cannot start another generation from the token callback"
+        case .invalidToken:
+            "qwen4_exp metal decoder: input token outside the vocabulary"
+        case .commandFailed(let status):
+            "qwen4_exp metal decoder: command buffer did not complete (status \(status.rawValue))"
         }
+    }
+}
+
+/// Submitted in order on one queue. Even on allocation or completion failure every
+/// submitted command must finish before the decoder's unretained resources go away.
+struct Qwen4ExpMetalCommands {
+    struct Failures: LocalizedError {
+        let errors: [Error]
+        var errorDescription: String? { errors.map(\.localizedDescription).joined(separator: "; ") }
+    }
+
+    static func check(_ status: MTLCommandBufferStatus, _ error: Error?) throws {
+        if let error { throw error }
+        guard status == .completed else { throw Qwen4ExpMetalDecoderError.commandFailed(status) }
+    }
+
+    private var pending = [MTLCommandBuffer]()
+    private let checkCompletion: (MTLCommandBufferStatus, Error?) throws -> Void
+    var isEmpty: Bool { pending.isEmpty }
+
+    init(checkCompletion: @escaping (MTLCommandBufferStatus, Error?) throws -> Void = Self.check) {
+        self.checkCompletion = checkCompletion
+    }
+
+    mutating func enqueue(_ command: @autoclosure () throws -> MTLCommandBuffer) throws {
+        do {
+            pending.append(try command())
+        } catch {
+            try wait(failure: error)
+        }
+    }
+
+    /// Keep a single step in flight only if every step before it succeeded.
+    mutating func wait(keepingLast: Bool = false, failure: Error? = nil) throws {
+        var errors = failure.map { [$0] } ?? []
+        var done = 0
+        for buffer in pending {
+            if keepingLast, errors.isEmpty, done + 1 == pending.count { break }
+            done += 1
+            buffer.waitUntilCompleted()
+            do {
+                try checkCompletion(buffer.status, buffer.error)
+            } catch {
+                errors.append(error)
+            }
+        }
+        pending.removeFirst(done)
+        if errors.count > 1 { throw Failures(errors: errors) }
+        if let error = errors.first { throw error }
+    }
+
+    static func finish(_ buffer: MTLCommandBuffer) throws {
+        buffer.waitUntilCompleted()
+        try check(buffer.status, buffer.error)
     }
 }
 
@@ -358,28 +427,53 @@ struct Qwen4ExpMetalSlice {
     }
 }
 
-extension MTLDevice {
-    /// The memory of `array` without a copy: the buffer starts at the page the data starts in.
-    /// Nil for an array that is not row contiguous.
-    func qwen4ExpWrap(_ array: MLXArray) -> Qwen4ExpMetalSlice? {
-        eval(array)
-        var expected = 1
-        for (size, stride) in zip(array.shape, array.strides).reversed() where size > 1 {
-            guard stride == expected else { return nil }
+private func qwen4ExpIsRowContiguous(_ array: MLXArray) -> Bool {
+    let ndim = Int(mlx_array_ndim(array.ctx))
+    guard ndim > 0 else { return true }
+    guard let shape = mlx_array_shape(array.ctx),
+        let strides = mlx_array_strides(array.ctx)
+    else { return false }
+    var expected = 1
+    for axis in stride(from: ndim - 1, through: 0, by: -1) {
+        let size = Int(shape[axis])
+        guard size > 0 else { return false }
+        if size > 1 {
+            guard strides[axis] == expected else { return false }
             expected *= size
         }
-        let address = array.asData(access: .noCopy).data.withUnsafeBytes {
-            Int(bitPattern: $0.baseAddress)
-        }
-        guard address != 0 else { return nil }
+    }
+    return true
+}
+
+/// The alignment in bytes a wrapped array of `dtype` must have: that of a Metal vector of
+/// four elements, 8 for two-byte elements and 16, the alignment of malloc, for wider ones.
+func qwen4ExpWrapAlignment(_ dtype: DType) -> Int {
+    min(max(4 * dtype.size, 8), 16)
+}
+
+extension MTLDevice {
+    /// The memory of `array` without a copy: the buffer starts at the page the data starts in.
+    /// Nil for an array that is empty, not row contiguous, or not aligned for the kernels.
+    func qwen4ExpWrap(_ array: MLXArray) -> Qwen4ExpMetalSlice? {
+        // Pin the evaluated storage independently of any later update of the model's
+        // array handle. Metal can retain a buffer past the lifetime of the decoder.
+        let storage = array.materialized()
+        guard let source = mlx_array_data_uint8(storage.ctx), storage.size > 0,
+            qwen4ExpIsRowContiguous(storage)
+        else { return nil }
+        let address = Int(bitPattern: source)
+        // The router kernels read a weight four elements at a time (`vec<T, 4>`). An
+        // allocation of mlx's is aligned for that; a view that starts inside one need not be.
+        guard address % qwen4ExpWrapAlignment(array.dtype) == 0 else { return nil }
         let page = Int(getpagesize())
         let start = address & ~(page - 1)
         let offset = address - start
-        let length = (offset + array.nbytes + page - 1) & ~(page - 1)
-        guard
+        let length = (offset + storage.nbytes + page - 1) & ~(page - 1)
+        guard let base = UnsafeMutableRawPointer(bitPattern: start),
             let buffer = makeBuffer(
-                bytesNoCopy: UnsafeMutableRawPointer(bitPattern: start)!, length: length,
-                options: .storageModeShared, deallocator: nil)
+                bytesNoCopy: base,
+                length: length, options: .storageModeShared,
+                deallocator: { [storage] _, _ in withExtendedLifetime(storage) {} })
         else { return nil }
         return Qwen4ExpMetalSlice(
             buffer: buffer, offset: offset, dtype: array.dtype, count: array.size, owner: array)
@@ -629,6 +723,8 @@ final class Qwen4ExpMetalProgram {
         /// A dispatch that depends on none of the ones since the step before it.
         case side(Qwen4ExpMetalDispatch)
         case dynamic((Int) -> [Qwen4ExpMetalDispatch])
+        /// Dynamic stages where dispatches within the same inner array run concurrently.
+        case dynamicStages((Int) -> [[Qwen4ExpMetalDispatch]])
     }
 
     private(set) var steps = [Step]()
@@ -642,6 +738,10 @@ final class Qwen4ExpMetalProgram {
 
     func append(dynamic build: @escaping (Int) -> [Qwen4ExpMetalDispatch]) {
         steps.append(.dynamic(build))
+    }
+
+    func append(stages build: @escaping (Int) -> [[Qwen4ExpMetalDispatch]]) {
+        steps.append(.dynamicStages(build))
     }
 
     /// Run `dispatches` in order alongside the fixed dispatches appended next, one each.
@@ -681,6 +781,11 @@ final class Qwen4ExpMetalProgram {
             case .side(let dispatch): run(dispatch, barrier: false)
             case .dynamic(let build):
                 for dispatch in build(position) { run(dispatch, barrier: true) }
+            case .dynamicStages(let build):
+                for stage in build(position) where !stage.isEmpty {
+                    run(stage[0], barrier: true)
+                    for dispatch in stage.dropFirst() { run(dispatch, barrier: false) }
+                }
             }
         }
     }
@@ -691,6 +796,7 @@ final class Qwen4ExpMetalProgram {
             switch step {
             case .fixed(let dispatch), .side(let dispatch): [dispatch]
             case .dynamic(let build): build(position)
+            case .dynamicStages(let build): build(position).flatMap { $0 }
             }
         }
     }
@@ -881,7 +987,18 @@ final class Qwen4ExpMetalDecoder {
     private let hyper: Qwen4ExpMetalSlice
     private let hyperMid: Qwen4ExpMetalSlice
     private var convStates = [[Qwen4ExpMetalSlice]]()
-    private var recurrentStates = [Qwen4ExpMetalSlice]()
+    /// Each linear layer's recurrent state; with pairs, two buffers, the state in the one
+    /// at `recurrent`: a pair's second position writes the other one.
+    private var recurrentStates = [[Qwen4ExpMetalSlice]]()
+    private var recurrent = 0
+    /// The step programs by `parity + 2 * recurrent`.
+    private var variant: Int { parity + 2 * recurrent }
+    /// What dropping the second position of the last pair step takes back.
+    private var lastStepWasPair = false
+    private var pooledBeforeSecond = [Int]()
+    private var pleBackups = [Int: (history: Qwen4ExpMetalSlice, conv: Qwen4ExpMetalSlice)]()
+    private var pleRestores = [Qwen4ExpMetalDispatch]()
+    private var tokenRestore: (dispatch: Qwen4ExpMetalDispatch, position: Int)?
     private var keys = [Qwen4ExpMetalSlice]()
     private var values = [Qwen4ExpMetalSlice]()
     private var indexerKeys = [Qwen4ExpMetalSlice]()
@@ -902,16 +1019,39 @@ final class Qwen4ExpMetalDecoder {
     private var pleHistories = [Int: Qwen4ExpMetalSlice]()
     private var pleConvs = [Int: Qwen4ExpMetalSlice]()
     private let layers: [Qwen4ExpMetalLayerWeights]
+    // Metal counts each no-copy buffer in the residency set, even over the same pages.
+    // Share one per weight across all programs. The slice keeps its MLXArray alive.
+    private(set) var weightBuffers = [ObjectIdentifier: Qwen4ExpMetalSlice]()
     /// Keeps the buffers the steps bind resident; see ``keepResident(_:)``.
     private var residency: AnyObject?
     private var residencyRefresh: DispatchSourceTimer?
 
     /// - Parameter head: when given, a step runs the whole model, from the token to the next
     ///   one; without it, the layers from the streams to the streams.
+    /// The decoder can also decode two consecutive positions in a step, the
+    /// kernels whose weights both read running once for the two.
+    let pair: Bool
+    private var pairPrograms = [Qwen4ExpMetalProgram]()
+    private var hyperB: Qwen4ExpMetalSlice?
+    private var hyperMidB: Qwen4ExpMetalSlice?
+    /// The token the second position decodes, then the token it produced.
+    private var tokenB: Qwen4ExpMetalSlice?
+    private var logitsB: Qwen4ExpMetalSlice?
+    /// The token a pair step being encoded proposes for its second position.
+    private var proposal: Int32 = 0
+    private let arrivalsBuffer: Qwen4ExpMetalSlice
+
     init(
         dimensions: Qwen4ExpMetalDimensions, layers: [Qwen4ExpMetalLayerWeights],
-        head: Qwen4ExpMetalHeadWeights? = nil, capacity: Int
+        head: Qwen4ExpMetalHeadWeights? = nil, capacity: Int, pair: Bool = false,
+        weightBuffers: [ObjectIdentifier: Qwen4ExpMetalSlice] = [:]
     ) throws {
+        self.pair = pair
+        self.weightBuffers = weightBuffers
+        if let head, head.embedding.weight.dim(0) != head.vocabulary {
+            throw Qwen4ExpMetalDecoderError.unsupported(
+                "embedding and head vocabulary sizes differ")
+        }
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
         else { throw Qwen4ExpMetalDecoderError.noDevice }
         self.device = device
@@ -930,11 +1070,24 @@ final class Qwen4ExpMetalDecoder {
             own.append(slice.buffer)
             return slice
         }
-        hyper = try buffer(d.dtype, d.width)
-        hyperMid = try buffer(d.dtype, d.width)
+        // With a pair, the second position's values follow the first's in every buffer.
+        let copies = pair ? 2 : 1
+        let hyperBoth = try buffer(d.dtype, copies * d.width)
+        let hyperMidBoth = try buffer(d.dtype, copies * d.width)
+        hyper = hyperBoth.slice(0, d.width)
+        hyperMid = hyperMidBoth.slice(0, d.width)
+        if pair {
+            hyperB = hyperBoth.slice(d.width, d.width)
+            hyperMidB = hyperMidBoth.slice(d.width, d.width)
+        }
         token = try buffer(.int32, 1)
+        if pair { tokenB = try buffer(.int32, 1) }
         self.head = head
-        logitsBuffer = try head.map { try buffer(d.dtype, $0.vocabulary) }
+        let logitsBoth = try head.map { try buffer(d.dtype, copies * $0.vocabulary) }
+        logitsBuffer = head.flatMap { head in logitsBoth?.slice(0, head.vocabulary) }
+        if pair, let head, let logitsBoth {
+            logitsB = logitsBoth.slice(head.vocabulary, head.vocabulary)
+        }
         produced = head == nil ? nil : try buffer(.int32, capacity)
         var pleScratch: PLEScratch?
         for layer in layers {
@@ -948,6 +1101,12 @@ final class Qwen4ExpMetalDecoder {
                             [ple.ngramSize], values: MLXArray(Int32(ple.eos)), dtype: .int32))
                     pleHistories[convStates.count] = history
                     pleConvs[convStates.count] = try buffer(d.dtype, ple.convRows * d.width)
+                    if pair {
+                        pleBackups[convStates.count] = (
+                            try buffer(.int32, ple.ngramSize),
+                            try buffer(d.dtype, ple.convRows * d.width)
+                        )
+                    }
                     if pleScratch == nil {
                         pleScratch = try PLEScratch(dimensions: d, ple: ple, buffer: buffer)
                     }
@@ -955,7 +1114,8 @@ final class Qwen4ExpMetalDecoder {
                 convStates.append([
                     try buffer(d.dtype, d.convStateCount), try buffer(d.dtype, d.convStateCount),
                 ])
-                recurrentStates.append(try buffer(.float32, d.recurrentStateCount))
+                recurrentStates.append(
+                    try (0 ..< copies).map { _ in try buffer(.float32, d.recurrentStateCount) })
             case .attention:
                 guard capacity % d.compressRatio == 0 else {
                     throw Qwen4ExpMetalDecoderError.unsupported(
@@ -967,10 +1127,27 @@ final class Qwen4ExpMetalDecoder {
                 pooled.append(
                     try buffer(d.dtype, capacity / d.compressRatio * d.indexerHeadDim))
                 pooledCounts.append(0)
+                pooledBeforeSecond.append(0)
             }
         }
-        let scratch = try Scratch(dimensions: d, capacity: capacity, buffer: buffer)
-        for parity in 0 ..< 2 {
+        var both = [Qwen4ExpMetalSlice]()
+        let scratch = try Scratch(dimensions: d, capacity: capacity) { dtype, count in
+            // The second position's values right after the first's, a small buffer's at 16.
+            let all = try buffer(dtype, pair ? 2 * max(count, 16) : count)
+            both.append(all)
+            return all.slice(0, count)
+        }
+        arrivalsBuffer = scratch.arrivals
+        var second: Scratch?
+        if pair {
+            var next = 0
+            second = try Scratch(dimensions: d, capacity: capacity) { _, count in
+                defer { next += 1 }
+                return both[next].slice(max(count, 16), count)
+            }
+        }
+        for variant in 0 ..< 2 * copies {
+            let parity = variant % 2
             let program = Qwen4ExpMetalProgram()
             // The first PLE's token part reads only the tokens: it runs alongside the
             // dispatches before its layer.
@@ -980,7 +1157,8 @@ final class Qwen4ExpMetalDecoder {
                 guard case .linear(let weights) = layer else { continue }
                 if let ple = weights.ple, let pleScratch, let history = pleHistories[linear] {
                     let tokens = Qwen4ExpMetalProgram()
-                    try encodePLETokens(ple, into: tokens, scratch: pleScratch, history: history)
+                    try encodePLETokens(
+                        ple, into: tokens, scratch: pleScratch, history: history, token: token)
                     program.appendSide(tokens.fixedDispatches)
                     sideLayer = linear
                     break
@@ -988,7 +1166,7 @@ final class Qwen4ExpMetalDecoder {
                 linear += 1
             }
             if let head {
-                try encodeEmbedding(head, into: program)
+                try encodeEmbedding(head, into: program, token: token, streams: hyper)
             }
             linear = 0
             var attention = 0
@@ -1002,15 +1180,17 @@ final class Qwen4ExpMetalDecoder {
                             program.flushSide()
                         } else {
                             try encodePLETokens(
-                                ple, into: program, scratch: pleScratch, history: history)
+                                ple, into: program, scratch: pleScratch, history: history,
+                                token: token)
                         }
-                        try encodePLE(ple, into: program, scratch: pleScratch, conv: conv)
+                        try encodePLE(
+                            ple, into: program, scratch: pleScratch, conv: conv, streams: hyper)
                     }
                     try encodeLinearLayer(
                         weights, into: program, scratch: scratch,
                         convIn: convStates[linear][parity],
                         convOut: convStates[linear][1 - parity],
-                        recurrent: recurrentStates[linear])
+                        recurrent: recurrentStates[linear][variant / 2])
                     linear += 1
                 case .attention(let weights):
                     try encodeAttentionLayer(
@@ -1025,7 +1205,38 @@ final class Qwen4ExpMetalDecoder {
             }
             programs.append(program)
         }
+        if let second {
+            for variant in 0 ..< 4 {
+                pairPrograms.append(
+                    try buildPairProgram(
+                        parity: variant % 2, recurrent: variant / 2, first: scratch,
+                        second: second, pleScratch: pleScratch))
+            }
+            for (layer, backup) in pleBackups.sorted(by: { $0.key < $1.key }) {
+                pleRestores.append(try copy(backup.history, into: pleHistories[layer]!))
+                pleRestores.append(try copy(backup.conv, into: pleConvs[layer]!))
+            }
+            if let produced {
+                let restore = try custom(
+                    Qwen4ExpMetalKernelSpecs.restoreToken, template: [],
+                    inputs: [.buffer(produced), .value(.int32(0), .int32, count: 1, rank: 0)],
+                    outputs: [token], grid: (1, 1, 1), group: (1, 1, 1))
+                tokenRestore = (restore, restore.values.firstIndex { $0.0 == 1 }!)
+            }
+        }
         keepResident(own)
+    }
+
+    /// The fixed bindings across all step variants, including constant buffers.
+    func visitFixedBuffers(_ visit: (MTLBuffer?) -> Void) {
+        for program in programs + pairPrograms {
+            for step in program.steps {
+                switch step {
+                case .fixed(let dispatch), .side(let dispatch): dispatch.buffers.forEach(visit)
+                case .dynamic, .dynamicStages: break
+                }
+            }
+        }
     }
 
     /// Ask the system to keep `own`, the decoder's buffers, and the weights its steps bind
@@ -1052,35 +1263,37 @@ final class Qwen4ExpMetalDecoder {
             set.addAllocation(buffer)
         }
         own.forEach(add)
-        for program in programs {
-            for step in program.steps {
-                switch step {
-                case .fixed(let dispatch), .side(let dispatch): dispatch.buffers.forEach(add)
-                case .dynamic: break
-                }
-            }
-        }
+        for slice in weightBuffers.values { add(slice.buffer) }
+        visitFixedBuffers(add)
         set.commit()
         set.requestResidency()
         queue.addResidencySet(set)
         residency = set
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
-        timer.setEventHandler { set.requestResidency() }
+        timer.setEventHandler { [weak self] in
+            (self?.residency as? MTLResidencySet)?.requestResidency()
+        }
         timer.resume()
         residencyRefresh = timer
     }
 
     deinit {
         residencyRefresh?.cancel()
+        if #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *),
+            let set = residency as? MTLResidencySet
+        {
+            queue.removeResidencySet(set)
+            set.endResidency()
+        }
     }
 
     /// The dispatches of the next token's step.
     var dispatchCount: Int {
-        programs[parity].steps.reduce(0) { count, step in
+        programs[variant].steps.reduce(0) { count, step in
             switch step {
             case .fixed, .side: count + 1
-            case .dynamic: count
+            case .dynamic, .dynamicStages: count
             }
         }
     }
@@ -1089,25 +1302,61 @@ final class Qwen4ExpMetalDecoder {
         hyper.store(streams.reshaped(-1))
     }
 
+    func setArrivalsForTesting(_ value: UInt32) {
+        arrivalsBuffer.store(MLXArray([value]))
+    }
+
     func streams() -> MLXArray {
         hyper.load([1, 1, dimensions.width])
     }
 
+    /// The streams of a pair's first or second position.
+    func setStreams(_ streams: MLXArray, second: Bool) {
+        (second ? hyperB! : hyper).store(streams.reshaped(-1))
+    }
+
+    func streams(second: Bool) -> MLXArray {
+        (second ? hyperB! : hyper).load([1, 1, dimensions.width])
+    }
+
+    /// Validate every slot before copying any part of an external cache.
+    static func acceptsLinearState(
+        dimensions d: Qwen4ExpMetalDimensions, ple: Qwen4ExpMetalPLEWeights?, _ state: [MLXArray]
+    ) -> Bool {
+        guard state.count >= 2,
+            state[0].shape == [1, d.convKernel - 1, d.convChannels], state[0].dtype == d.dtype,
+            state[1].shape == [1, d.valueHeads, d.valueHeadDim, d.keyHeadDim],
+            state[1].dtype == .float32
+        else { return false }
+        guard let ple else { return state.count == 2 }
+        return state.count == 4 && state[2].shape == [1, ple.convRows - 1, d.width]
+            && state[2].dtype == d.dtype && state[3].shape == [1, ple.ngramSize - 1]
+            && state[3].dtype == .int32
+    }
+
+    func acceptsLinearState(_ layer: Int, _ state: [MLXArray]) -> Bool {
+        guard case .linear(let weights) = linearWeights(layer) else { return false }
+        return Self.acceptsLinearState(dimensions: dimensions, ple: weights.ple, state)
+    }
+
     func setLinearState(_ layer: Int, conv: MLXArray, recurrent: MLXArray) {
         convStates[layer][parity].store(conv.reshaped(-1))
-        recurrentStates[layer].store(recurrent.reshaped(-1))
+        recurrentStates[layer][self.recurrent].store(recurrent.reshaped(-1))
     }
 
     func linearState(_ layer: Int) -> (conv: MLXArray, recurrent: MLXArray) {
         let d = dimensions
         return (
             convStates[layer][parity].load([1, d.convKernel - 1, d.convChannels]),
-            recurrentStates[layer].load([1, d.valueHeads, d.valueHeadDim, d.keyHeadDim])
+            recurrentStates[layer][recurrent].load([1, d.valueHeads, d.valueHeadDim, d.keyHeadDim])
         )
     }
 
     /// The token the next step decodes.
     func setToken(_ token: Int) {
+        precondition(
+            head.map { token >= 0 && token < $0.vocabulary } ?? (token >= 0),
+            "qwen4_exp metal decoder: input token outside the vocabulary")
         self.token.buffer.contents().storeBytes(
             of: Int32(token), toByteOffset: self.token.offset, as: Int32.self)
     }
@@ -1226,44 +1475,179 @@ final class Qwen4ExpMetalDecoder {
     /// Encode one token's step: the states it writes are the ones the next step reads.
     func encodeStep(_ encoder: MTLComputeCommandEncoder) {
         precondition(position < capacity, "qwen4_exp metal decoder: the caches are full")
-        programs[parity].encode(encoder, position: position)
+        programs[variant].encode(encoder, position: position)
         parity = 1 - parity
         position += 1
+        lastStepWasPair = false
+    }
+
+    private func commands(_ encode: (MTLComputeCommandEncoder) -> Void) throws -> MTLCommandBuffer {
+        // A caller may decode on a thread whose own pool drains only when the thread exits.
+        // A command buffer or encoder left in that pool holds one of the queue's 64 buffers
+        // for the whole generation, and the queue blocks when it has none left.
+        try autoreleasepool {
+            guard let commands = queue.makeCommandBufferWithUnretainedReferences(),
+                let encoder = commands.makeComputeCommandEncoder(dispatchType: .concurrent)
+            else { throw Qwen4ExpMetalDecoderError.commandAllocation }
+            encode(encoder)
+            encoder.endEncoding()
+            return commands
+        }
     }
 
     /// Queue one token's step after the ones before it, without waiting.
-    @discardableResult
-    func submit() -> MTLCommandBuffer {
-        let commands = queue.makeCommandBufferWithUnretainedReferences()!
-        let encoder = commands.makeComputeCommandEncoder(dispatchType: .concurrent)!
-        encodeStep(encoder)
-        encoder.endEncoding()
+    func submit() throws -> MTLCommandBuffer {
+        let commands = try commands(encodeStep)
         commands.commit()
         return commands
     }
 
     /// Run one token's step and wait for it.
-    func step() {
-        submit().waitUntilCompleted()
+    func step() throws {
+        try Qwen4ExpMetalCommands.finish(submit())
+    }
+
+    /// The CPU can encode the next likely pair while the previous pair runs.
+    /// No commands are submitted and no state advances until the actual proposal,
+    /// position and cache variant agree. Only the attention programs mutate their
+    /// pooled-block counters while encoding.
+    struct PreparedPair {
+        fileprivate let owner: Qwen4ExpMetalDecoder
+        fileprivate let position: Int
+        fileprivate let variant: Int
+        fileprivate let proposal: Int
+        fileprivate let initial: [Int]
+        fileprivate let beforeSecond: [Int]
+        fileprivate let after: [Int]
+        fileprivate let buffer: MTLCommandBuffer
+    }
+
+    func preparePair(proposal: Int) throws -> PreparedPair {
+        precondition(pair && position + 1 < capacity)
+        precondition(
+            head.map { proposal >= 0 && proposal < $0.vocabulary } ?? (proposal >= 0),
+            "qwen4_exp metal decoder: proposed token outside the vocabulary")
+        let initial = pooledCounts
+        let previous = pooledBeforeSecond
+        let oldProposal = self.proposal
+        defer {
+            pooledCounts = initial
+            pooledBeforeSecond = previous
+            self.proposal = oldProposal
+        }
+        let buffer = try commands { encoder in
+            self.proposal = Int32(proposal)
+            pairPrograms[variant].encode(encoder, position: position)
+        }
+        return PreparedPair(
+            owner: self, position: position, variant: variant, proposal: proposal, initial: initial,
+            beforeSecond: pooledBeforeSecond, after: pooledCounts, buffer: buffer)
+    }
+
+    /// Encode a step of two positions: the token the last step left, then `proposal`. The
+    /// conv states go there and back, so the parity stays.
+    func encodePairStep(_ encoder: MTLComputeCommandEncoder, proposal: Int) {
+        precondition(pair, "qwen4_exp metal decoder: not a pair decoder")
+        precondition(position + 1 < capacity, "qwen4_exp metal decoder: the caches are full")
+        precondition(
+            head.map { proposal >= 0 && proposal < $0.vocabulary } ?? (proposal >= 0),
+            "qwen4_exp metal decoder: proposed token outside the vocabulary")
+        self.proposal = Int32(proposal)
+        pairPrograms[variant].encode(encoder, position: position)
+        advancePair()
+    }
+
+    private func advancePair() {
+        position += 2
+        recurrent = 1 - recurrent
+        lastStepWasPair = true
+    }
+
+    /// Keep only the first position of the pair step just encoded: the decoder is as after a
+    /// single step of that position. Before any other step is encoded.
+    func encodeDropSecond(_ encoder: MTLComputeCommandEncoder) {
+        precondition(lastStepWasPair, "qwen4_exp metal decoder: the last step was not a pair")
+        lastStepWasPair = false
+        position -= 1
+        // The first position left the conv state in the other buffer and the recurrent
+        // state where it was.
+        parity = 1 - parity
+        recurrent = 1 - recurrent
+        pooledCounts = pooledBeforeSecond
+        // The token the next step decodes is the first position's, whether or not it was
+        // the proposal: the pair may have left the second's.
+        var restores = pleRestores
+        if var restore = tokenRestore {
+            restore.dispatch.values[restore.position].1 = .int32(Int32(position - 1))
+            restores.append(restore.dispatch)
+        }
+        var current: MTLComputePipelineState?
+        if !restores.isEmpty {
+            encoder.memoryBarrier(scope: .buffers)
+            for dispatch in restores {
+                Qwen4ExpMetalProgram.run(dispatch, on: encoder, current: &current)
+            }
+        }
+    }
+
+    func dropSecond() throws -> MTLCommandBuffer {
+        let commands = try commands(encodeDropSecond)
+        commands.commit()
+        return commands
+    }
+
+    func submitPair(proposal: Int, prepared: PreparedPair? = nil) throws -> MTLCommandBuffer {
+        if let prepared, prepared.owner === self, prepared.position == position,
+            prepared.variant == variant, prepared.proposal == proposal,
+            prepared.initial == pooledCounts, prepared.buffer.status == .notEnqueued
+        {
+            pooledCounts = prepared.after
+            pooledBeforeSecond = prepared.beforeSecond
+            advancePair()
+            prepared.buffer.commit()
+            return prepared.buffer
+        }
+        let commands = try commands { encodePairStep($0, proposal: proposal) }
+        commands.commit()
+        return commands
+    }
+
+    func pairStep(proposal: Int) throws {
+        try Qwen4ExpMetalCommands.finish(submitPair(proposal: proposal))
+    }
+
+    /// The second position's logits and the token it produced, after a pair step.
+    func secondLogits() -> MLXArray {
+        guard let head, let logitsB else { preconditionFailure("no head or not a pair decoder") }
+        return logitsB.load([1, 1, head.vocabulary])
+    }
+
+    func secondToken() -> Int {
+        Int(tokenB!.load([1])[0].item(Int32.self))
     }
 
     /// Run one token's step with each dispatch in an encoder of its own and return the GPU
     /// time of each, in order: what each kernel costs, plus an encoder's start each.
-    func profileStep() throws -> [(name: String, seconds: Double)] {
-        precondition(position < capacity, "qwen4_exp metal decoder: the caches are full")
+    func profileStep(pair: Bool = false) throws -> [(name: String, seconds: Double)] {
+        precondition(!pair || self.pair, "qwen4_exp metal decoder: not a pair decoder")
+        precondition(
+            position + (pair ? 1 : 0) < capacity, "qwen4_exp metal decoder: the caches are full")
         guard device.supportsCounterSampling(.atStageBoundary),
             let timestamps = device.counterSets?.first(where: {
                 $0.name == MTLCommonCounterSet.timestamp.rawValue
             })
         else { throw Qwen4ExpMetalDecoderError.unsupported("no GPU timestamps") }
-        let dispatches = programs[parity].dispatches(position: position)
+        self.proposal = 0
+        let dispatches = (pair ? pairPrograms : programs)[variant].dispatches(position: position)
         let descriptor = MTLCounterSampleBufferDescriptor()
         descriptor.counterSet = timestamps
         descriptor.sampleCount = 2 * dispatches.count
         descriptor.storageMode = .shared
         let samples = try device.makeCounterSampleBuffer(descriptor: descriptor)
         let (cpuStart, gpuStart) = device.sampleTimestamps()
-        let commands = queue.makeCommandBuffer()!
+        guard let commands = queue.makeCommandBuffer() else {
+            throw Qwen4ExpMetalDecoderError.commandAllocation
+        }
         for (index, dispatch) in dispatches.enumerated() {
             let pass = MTLComputePassDescriptor()
             pass.dispatchType = .serial
@@ -1271,16 +1655,19 @@ final class Qwen4ExpMetalDecoder {
             attachment.sampleBuffer = samples
             attachment.startOfEncoderSampleIndex = 2 * index
             attachment.endOfEncoderSampleIndex = 2 * index + 1
-            let encoder = commands.makeComputeCommandEncoder(descriptor: pass)!
+            guard let encoder = commands.makeComputeCommandEncoder(descriptor: pass) else {
+                throw Qwen4ExpMetalDecoderError.commandAllocation
+            }
             var current: MTLComputePipelineState?
             Qwen4ExpMetalProgram.run(dispatch, on: encoder, current: &current)
             encoder.endEncoding()
         }
         commands.commit()
-        commands.waitUntilCompleted()
+        try Qwen4ExpMetalCommands.finish(commands)
         let (cpuEnd, gpuEnd) = device.sampleTimestamps()
-        parity = 1 - parity
-        position += 1
+        if pair { recurrent = 1 - recurrent } else { parity = 1 - parity }
+        position += pair ? 2 : 1
+        lastStepWasPair = pair
         let secondsPerTick =
             gpuEnd > gpuStart ? Double(cpuEnd - cpuStart) / Double(gpuEnd - gpuStart) / 1e9 : 1e-9
         let data = try samples.resolveCounterRange(0 ..< 2 * dispatches.count)!
@@ -1328,6 +1715,8 @@ final class Qwen4ExpMetalDecoder {
         /// The best logit of each chunk of the vocabulary and its index.
         let argmaxValues: Qwen4ExpMetalSlice
         let argmaxIndices: Qwen4ExpMetalSlice
+        /// The second position's conv state before the last value head copies it into place.
+        let convTemp: Qwen4ExpMetalSlice
         /// The threadgroups of a fused kernel that have finished, zero between dispatches.
         let arrivals: Qwen4ExpMetalSlice
 
@@ -1370,6 +1759,7 @@ final class Qwen4ExpMetalDecoder {
             qsaPartials = try buffer(.float32, d.heads * chunks * d.headDim)
             argmaxValues = try buffer(.float32, 32 * 1024)
             argmaxIndices = try buffer(.uint32, 32 * 1024)
+            convTemp = try buffer(d.dtype, d.convStateCount)
             arrivals = try buffer(.uint32, 1)
         }
     }
@@ -1421,16 +1811,27 @@ final class Qwen4ExpMetalDecoder {
     // MARK: Dispatch building
 
     private func wrap(_ array: MLXArray, _ what: String) throws -> Qwen4ExpMetalSlice {
-        guard let slice = device.qwen4ExpWrap(array) else {
-            throw Qwen4ExpMetalDecoderError.unsupported("\(what) is not row contiguous")
+        let key = ObjectIdentifier(array)
+        if let slice = weightBuffers[key],
+            let current = mlx_array_data_uint8(array.ctx),
+            UnsafeRawPointer(current)
+                == UnsafeRawPointer(slice.buffer.contents()).advanced(by: slice.offset),
+            slice.count == array.size, slice.dtype == array.dtype,
+            qwen4ExpIsRowContiguous(array)
+        {
+            return slice
         }
+        guard let slice = device.qwen4ExpWrap(array) else {
+            throw Qwen4ExpMetalDecoderError.unsupported("cannot wrap \(what) without a copy")
+        }
+        weightBuffers[key] = slice
         return slice
     }
 
     private func wrap(_ linear: QuantizedLinear, _ what: String) throws -> [Qwen4ExpMetalSlice] {
         guard linear.bits == 4, linear.mode == .affine, linear.groupSize == dimensions.groupSize,
             linear.bias == nil, let biases = linear.biases,
-            linear.scales.dtype == dimensions.dtype
+            linear.scales.dtype == dimensions.dtype, biases.dtype == dimensions.dtype
         else {
             throw Qwen4ExpMetalDecoderError.unsupported("\(what) is not 4-bit affine")
         }
@@ -1439,11 +1840,16 @@ final class Qwen4ExpMetalDecoder {
         ]
     }
 
+    /// The expert kernels index the packed weights as the shared projections' are packed:
+    /// the same layout or none.
     private func wrap(_ linear: QuantizedSwitchLinear, _ what: String) throws
         -> [Qwen4ExpMetalSlice]
     {
-        guard let biases = linear.biases else {
-            throw Qwen4ExpMetalDecoderError.unsupported("\(what) has no biases")
+        guard linear.bits == 4, linear.mode == .affine, linear.groupSize == dimensions.groupSize,
+            linear.bias == nil, let biases = linear.biases,
+            linear.scales.dtype == dimensions.dtype, biases.dtype == dimensions.dtype
+        else {
+            throw Qwen4ExpMetalDecoderError.unsupported("\(what) is not 4-bit affine")
         }
         return [
             try wrap(linear.weight, what), try wrap(linear.scales, what), try wrap(biases, what),
@@ -1716,43 +2122,318 @@ final class Qwen4ExpMetalDecoder {
             program, try wrap(layer.inProjection, "input projection"), rows: d.projected,
             x: scratch.mixed, y: scratch.projected)
 
-        let invScale = pow(Float(d.keyHeadDim), -0.5)
-        let qkv = scratch.projected.slice(0, d.convChannels)
-        let z = scratch.projected.slice(d.convChannels, d.valueDim)
-        let b = scratch.projected.slice(d.convChannels + d.valueDim, d.valueHeads)
-        let a = scratch.projected.slice(d.convChannels + d.valueDim + d.valueHeads, d.valueHeads)
         program.append(
-            try custom(
-                Qwen4ExpKernelSpecs.gatedDeltaNet,
-                template: [
-                    ("T", .dtype(d.dtype)), ("HK", .int(d.keyHeads)), ("HV", .int(d.valueHeads)),
-                    ("DK", .int(d.keyHeadDim)), ("DV", .int(d.valueHeadDim)),
-                    ("KS", .int(d.convKernel)), ("S", .int(1)), ("SPLIT", .int(0)),
-                ],
-                inputs: [
-                    qkv, z, b, a, convIn, try wrap(layer.convWeight, "conv weight"),
-                    try wrap(layer.aLog, "A_log"), try wrap(layer.dtBias, "dt_bias"), recurrent,
-                    try wrap(layer.normWeight, "gated norm"),
-                    try constants([invScale * invScale, invScale]),
-                    try constants([1e-6 * invScale * invScale, layer.normEps]),
-                ].map { .buffer($0) },
-                outputs: [
-                    scratch.gated, convOut, recurrent, scratch.unusedConv, scratch.unusedState,
-                ],
-                grid: (1024 * d.valueHeads, 1, 1), group: (1024, 1, 1)))
+            try gatedDeltaNet(
+                layer, scratch: scratch, convIn: convIn, convOut: convOut, recurrent: recurrent,
+                recurrentOut: recurrent))
         try appendQmv(
             program, try wrap(layer.outProjection, "output projection"), rows: d.hidden,
             x: scratch.gated, y: scratch.attended, inject: attentionInject(scratch))
         try appendMoEBlock(program, layer.mlp, scratch: scratch)
     }
 
+    // MARK: Two-position steps
+
+    /// ``encodeLinearLayer`` for two consecutive positions: the hyper-connections and the
+    /// projections once for both, the Gated DeltaNet step and the experts once each, the
+    /// second position's after the first's. The conv state goes there and back, so a pair
+    /// leaves it where it found it.
+    private func encodeLinearLayerPair(
+        _ layer: Qwen4ExpMetalLinearLayerWeights, into program: Qwen4ExpMetalProgram,
+        first: Scratch, second: Scratch, conv: [Qwen4ExpMetalSlice],
+        recurrent: Qwen4ExpMetalSlice, recurrentNext: Qwen4ExpMetalSlice
+    ) throws {
+        guard let hyperB, let hyperMidB else { preconditionFailure("not a pair decoder") }
+        let d = dimensions
+        try appendHyperConnectionPair(
+            program, layer.attentionConnection, streams: hyper, down: first.attentionDown,
+            scratch: first)
+        try appendQmvPair(
+            program, try wrap(layer.inProjection, "input projection"), rows: d.projected,
+            x: first.mixed, y: first.projected)
+        program.append(
+            try gatedDeltaNetPair(
+                layer, first: first, conv0: conv[0], conv1: conv[1], recurrent: recurrent,
+                recurrentNext: recurrentNext))
+        try appendQmvPair(
+            program, try wrap(layer.outProjection, "output projection"), rows: d.hidden,
+            x: first.gated, y: first.attended, inject: attentionInject(first))
+        try appendHyperConnectionPair(
+            program, layer.mlp.connection, streams: hyperMid, down: first.mlpDown,
+            scratch: first)
+        try appendMoEExpertsPair(
+            program, layer.mlp, first: first, second: second, fromFirst: hyperMid,
+            intoFirst: hyper, fromSecond: hyperMidB, intoSecond: hyperB)
+    }
+
+    /// A step's program for two positions: the tokens `token` and the proposal.
+    private func buildPairProgram(
+        parity: Int, recurrent: Int, first: Scratch, second: Scratch, pleScratch: PLEScratch?
+    ) throws -> Qwen4ExpMetalProgram {
+        guard let tokenB, let hyperB else { preconditionFailure("not a pair decoder") }
+        let program = Qwen4ExpMetalProgram()
+        // The second position's token: its PLE reads it with or without a head.
+        let store = try custom(
+            Qwen4ExpMetalKernelSpecs.storeToken, template: [],
+            inputs: [.value(.int32(0), .int32, count: 1, rank: 0)], outputs: [tokenB],
+            grid: (1, 1, 1), group: (1, 1, 1))
+        let index = store.values.firstIndex { $0.0 == 0 }!
+        program.append { [unowned self] _ in
+            var store = store
+            store.values[index].1 = .int32(self.proposal)
+            return [store]
+        }
+        if let head {
+            program.appendSide([try embeddingDispatch(head, token: tokenB, streams: hyperB)])
+            program.append(try embeddingDispatch(head, token: token, streams: hyper))
+        }
+        var linear = 0
+        var attention = 0
+        for layer in layers {
+            switch layer {
+            case .linear(let weights):
+                if let ple = weights.ple, let pleScratch, let history = pleHistories[linear],
+                    let conv = pleConvs[linear]
+                {
+                    // The history and the conv state move on in place: one position, then
+                    // the other.
+                    try encodePLETokens(
+                        ple, into: program, scratch: pleScratch, history: history, token: token)
+                    try encodePLE(
+                        ple, into: program, scratch: pleScratch, conv: conv, streams: hyper)
+                    if let backup = pleBackups[linear] {
+                        program.appendSide([try copy(conv, into: backup.conv)])
+                        program.append(try copy(history, into: backup.history))
+                    }
+                    try encodePLETokens(
+                        ple, into: program, scratch: pleScratch, history: history, token: tokenB)
+                    try encodePLE(
+                        ple, into: program, scratch: pleScratch, conv: conv, streams: hyperB)
+                }
+                try encodeLinearLayerPair(
+                    weights, into: program, first: first, second: second,
+                    conv: [convStates[linear][parity], convStates[linear][1 - parity]],
+                    recurrent: recurrentStates[linear][recurrent],
+                    recurrentNext: recurrentStates[linear][1 - recurrent])
+                linear += 1
+            case .attention(let weights):
+                try encodeAttentionLayerPair(
+                    weights, into: program, first: first, second: second, slot: attention)
+                attention += 1
+            }
+        }
+        if let head, let logitsBuffer, let logitsB, let produced {
+            guard head.mixer.down.shape.0 == dimensions.lowrank else {
+                throw Qwen4ExpMetalDecoderError.unsupported("the final mixer has inject rows")
+            }
+            try appendHyperConnectionPair(
+                program, head.mixer, streams: hyper, down: first.attentionDown, scratch: first)
+            try appendQmvPair(
+                program, try wrap(head.lmHead, "LM head"), rows: head.vocabulary,
+                x: first.mixed, y: logitsBuffer)
+            try appendArgmaxPair(
+                program, first: first, second: second, logitsFirst: logitsBuffer,
+                logitsSecond: logitsB, vocabulary: head.vocabulary, tokenFirst: token,
+                tokenSecond: tokenB, produced: produced)
+            // The token the next step decodes: the second position's when the first
+            // produced the proposal, else the first's.
+            let commit = try custom(
+                Qwen4ExpMetalKernelSpecs.commitToken, template: [],
+                inputs: [.buffer(tokenB), .value(.int32(0), .int32, count: 1, rank: 0)],
+                outputs: [token], grid: (1, 1, 1), group: (1, 1, 1))
+            let commitIndex = commit.values.firstIndex { $0.0 == 1 }!
+            program.append { [unowned self] _ in
+                var commit = commit
+                commit.values[commitIndex].1 = .int32(self.proposal)
+                return [commit]
+            }
+        }
+        return program
+    }
+
+    /// `source` into `target`, a thread a value.
+    private func copy(_ source: Qwen4ExpMetalSlice, into target: Qwen4ExpMetalSlice) throws
+        -> Qwen4ExpMetalDispatch
+    {
+        precondition(source.count == target.count && source.dtype == target.dtype)
+        return try custom(
+            Qwen4ExpMetalKernelSpecs.copyValues, template: [], inputs: [.buffer(source)],
+            outputs: [target], grid: (source.count, 1, 1), group: (min(source.count, 256), 1, 1))
+    }
+
+    /// ``encodeAttentionLayer`` for two consecutive positions: the second's key goes into
+    /// the caches after the first's attention, and its own attention reads both.
+    private func encodeAttentionLayerPair(
+        _ layer: Qwen4ExpMetalAttentionLayerWeights, into program: Qwen4ExpMetalProgram,
+        first: Scratch, second: Scratch, slot: Int
+    ) throws {
+        guard let hyperB, let hyperMidB else { preconditionFailure("not a pair decoder") }
+        let d = dimensions
+        try appendHyperConnectionPair(
+            program, layer.attentionConnection, streams: hyper, down: first.attentionDown,
+            scratch: first)
+        try appendQmvPair(
+            program, try wrap(layer.inProjection, "attention input projection"),
+            rows: d.attentionProjected, x: first.mixed, y: first.attentionProjected)
+        try appendAttentionPair(program, layer, first: first, second: second, slot: slot)
+        try appendQmvPair(
+            program, try wrap(layer.outProjection, "attention output projection"),
+            rows: d.hidden, x: first.attentionGated, y: first.attended,
+            inject: attentionInject(first))
+        try appendHyperConnectionPair(
+            program, layer.mlp.connection, streams: hyperMid, down: first.mlpDown,
+            scratch: first)
+        try appendMoEExpertsPair(
+            program, layer.mlp, first: first, second: second, fromFirst: hyperMid,
+            intoFirst: hyper, fromSecond: hyperMidB, intoSecond: hyperB)
+    }
+
+    private func gatedDeltaNetPair(
+        _ layer: Qwen4ExpMetalLinearLayerWeights, first: Scratch, conv0: Qwen4ExpMetalSlice,
+        conv1: Qwen4ExpMetalSlice, recurrent: Qwen4ExpMetalSlice,
+        recurrentNext: Qwen4ExpMetalSlice
+    ) throws -> Qwen4ExpMetalDispatch {
+        let d = dimensions
+        let invScale = pow(Float(d.keyHeadDim), -0.5)
+        return try custom(
+            Qwen4ExpMetalKernelSpecs.gatedDeltaNetPair,
+            template: [
+                ("T", .dtype(d.dtype)), ("HK", .int(d.keyHeads)), ("HV", .int(d.valueHeads)),
+                ("DK", .int(d.keyHeadDim)), ("DV", .int(d.valueHeadDim)),
+                ("KS", .int(d.convKernel)), ("P_STRIDE", .int(max(d.projected, 16))),
+                ("Y_STRIDE", .int(max(d.valueDim, 16))),
+            ],
+            inputs: [
+                first.projected, try wrap(layer.convWeight, "conv weight"),
+                try wrap(layer.aLog, "A_log"), try wrap(layer.dtBias, "dt_bias"),
+                try wrap(layer.normWeight, "gated norm"),
+                try constants([invScale * invScale, invScale]),
+                try constants([1e-6 * invScale * invScale, layer.normEps]),
+            ].map { .buffer($0) },
+            outputs: [
+                first.gated, conv0, conv1, first.convTemp, recurrent, recurrentNext,
+                first.arrivals,
+            ],
+            grid: (1024 * d.valueHeads, 1, 1), group: (1024, 1, 1))
+    }
+
+    private func gatedDeltaNet(
+        _ layer: Qwen4ExpMetalLinearLayerWeights, scratch: Scratch, convIn: Qwen4ExpMetalSlice,
+        convOut: Qwen4ExpMetalSlice, recurrent: Qwen4ExpMetalSlice,
+        recurrentOut: Qwen4ExpMetalSlice
+    ) throws -> Qwen4ExpMetalDispatch {
+        let d = dimensions
+        let invScale = pow(Float(d.keyHeadDim), -0.5)
+        let qkv = scratch.projected.slice(0, d.convChannels)
+        let z = scratch.projected.slice(d.convChannels, d.valueDim)
+        let b = scratch.projected.slice(d.convChannels + d.valueDim, d.valueHeads)
+        let a = scratch.projected.slice(d.convChannels + d.valueDim + d.valueHeads, d.valueHeads)
+        return try custom(
+            Qwen4ExpKernelSpecs.gatedDeltaNet,
+            template: [
+                ("T", .dtype(d.dtype)), ("HK", .int(d.keyHeads)), ("HV", .int(d.valueHeads)),
+                ("DK", .int(d.keyHeadDim)), ("DV", .int(d.valueHeadDim)),
+                ("KS", .int(d.convKernel)), ("S", .int(1)), ("SPLIT", .int(0)),
+            ],
+            inputs: [
+                qkv, z, b, a, convIn, try wrap(layer.convWeight, "conv weight"),
+                try wrap(layer.aLog, "A_log"), try wrap(layer.dtBias, "dt_bias"), recurrent,
+                try wrap(layer.normWeight, "gated norm"),
+                try constants([invScale * invScale, invScale]),
+                try constants([1e-6 * invScale * invScale, layer.normEps]),
+            ].map { .buffer($0) },
+            outputs: [
+                scratch.gated, convOut, recurrentOut, scratch.unusedConv, scratch.unusedState,
+            ],
+            grid: (1024 * d.valueHeads, 1, 1), group: (1024, 1, 1))
+    }
+
+    /// ``appendHyperConnection`` for a pair: a row of threadgroups a position.
+    private func appendHyperConnectionPair(
+        _ program: Qwen4ExpMetalProgram, _ connection: Qwen4ExpMetalHyperConnectionWeights,
+        streams: Qwen4ExpMetalSlice, down: Qwen4ExpMetalSlice, scratch: Scratch
+    ) throws {
+        let d = dimensions
+        // The second position's rows follow the first's: `rows` of them. With inject rows
+        // the experts and the output projection read them from the second scratch, which
+        // starts `down.count` values on.
+        let rows = connection.down.shape.0
+        guard rows == d.lowrank || (rows == d.downRows && rows == down.count && rows >= 16),
+            d.hidden >= 16
+        else {
+            throw Qwen4ExpMetalDecoderError.unsupported("\(rows) hyper-connection rows in a pair")
+        }
+        let rowsPerGroup = max(1, min(32, 128 / (d.width / 512)))
+        var inputs = [
+            streams, try wrap(connection.normWeight, "hyper-connection norm"),
+        ]
+        inputs += try wrap(connection.down, "hyper-connection down")
+        inputs.append(try constants([connection.eps]))
+        program.append(
+            try custom(
+                Qwen4ExpKernelSpecs.hyperConnectionDownSplit,
+                template: [
+                    ("T", .dtype(d.dtype)), ("G", .int(d.streams)), ("D", .int(d.hidden)),
+                    ("N", .int(rows)), ("GS", .int(d.groupSize)),
+                    ("RPT", .int(rowsPerGroup)),
+                ],
+                inputs: inputs.map { .buffer($0) }, outputs: [scratch.normed, down],
+                grid: (1024 * ((rows + rowsPerGroup - 1) / rowsPerGroup), 2, 1),
+                group: (1024, 1, 1)))
+        let columns = 32
+        program.append(
+            try custom(
+                Qwen4ExpMetalKernelSpecs.hyperConnectionUpPair,
+                template: [
+                    ("T", .dtype(d.dtype)), ("G", .int(d.streams)), ("D", .int(d.hidden)),
+                    ("LR", .int(d.lowrank)), ("GS", .int(d.groupSize)), ("C", .int(columns)),
+                    ("DS", .int(rows)),
+                ],
+                inputs: ([down, scratch.normed] + (try wrap(connection.up, "hyper-connection up")))
+                    .map { .buffer($0) },
+                outputs: [scratch.mixed], grid: (1024 * (d.hidden / columns), 2, 1),
+                group: (1024, 1, 1)))
+    }
+
+    /// ``appendQmv`` for a pair: each row's weights read once for the two positions.
+    private func appendQmvPair(
+        _ program: Qwen4ExpMetalProgram, _ weights: [Qwen4ExpMetalSlice], rows: Int,
+        x: Qwen4ExpMetalSlice, y: Qwen4ExpMetalSlice,
+        inject: (
+            streams: Qwen4ExpMetalSlice, logits: Qwen4ExpMetalSlice,
+            updated: Qwen4ExpMetalSlice
+        )? = nil
+    ) throws {
+        let k = x.count
+        // The second position's values start a buffer's count on, 16 at the least.
+        precondition(k % 512 == 0 && y.count == rows && rows >= 16 && dimensions.downRows >= 16)
+        let (r, sgs) = rows <= 4096 ? (1, 4) : (4, 2)
+        let groups = (rows + r * sgs - 1) / (r * sgs)
+        var template: [(String, Qwen4ExpTemplateArgument)] = [
+            ("T", .dtype(dimensions.dtype)), ("K", .int(k)), ("N", .int(rows)),
+            ("GS", .int(dimensions.groupSize)), ("R", .int(r)), ("S", .int(sgs)),
+        ]
+        if inject != nil {
+            template.append(("G", .int(dimensions.streams)))
+            template.append(("LS", .int(dimensions.downRows)))
+        }
+        program.append(
+            try custom(
+                inject == nil
+                    ? Qwen4ExpMetalKernelSpecs.qmvPair : Qwen4ExpMetalKernelSpecs.qmvInjectPair,
+                template: template,
+                inputs: (weights + [x] + (inject.map { [$0.streams, $0.logits] } ?? []))
+                    .map { .buffer($0) },
+                outputs: [y] + (inject.map { [$0.updated] } ?? []),
+                grid: (32 * sgs * groups, 1, 1), group: (32 * sgs, 1, 1)))
+    }
+
     /// The token's row of the 4-bit embedding into every stream, as mlx's gather,
     /// `affine_dequantize` and `tiled` give it.
-    private func encodeEmbedding(
-        _ head: Qwen4ExpMetalHeadWeights, into program: Qwen4ExpMetalProgram
-    )
-        throws
-    {
+    private func embeddingDispatch(
+        _ head: Qwen4ExpMetalHeadWeights, token: Qwen4ExpMetalSlice,
+        streams hyper: Qwen4ExpMetalSlice
+    ) throws -> Qwen4ExpMetalDispatch {
         let d = dimensions
         let embedding = head.embedding
         guard embedding.mode == .affine, embedding.bits == 4,
@@ -1762,19 +2443,25 @@ final class Qwen4ExpMetalDecoder {
             throw Qwen4ExpMetalDecoderError.unsupported("the token embedding is not 4-bit affine")
         }
         let words = d.hidden / 8
-        program.append(
-            try custom(
-                Qwen4ExpMetalKernelSpecs.embedToken,
-                template: [
-                    ("T", .dtype(d.dtype)), ("D", .int(d.hidden)), ("G", .int(d.streams)),
-                    ("GS", .int(embedding.groupSize)),
-                ],
-                inputs: [
-                    token, try wrap(embedding.weight, "token embedding"),
-                    try wrap(embedding.scales, "token embedding scales"),
-                    try wrap(biases, "token embedding biases"),
-                ].map { .buffer($0) },
-                outputs: [hyper], grid: (words, 1, 1), group: (min(words, 256), 1, 1)))
+        return try custom(
+            Qwen4ExpMetalKernelSpecs.embedToken,
+            template: [
+                ("T", .dtype(d.dtype)), ("D", .int(d.hidden)), ("G", .int(d.streams)),
+                ("GS", .int(embedding.groupSize)),
+            ],
+            inputs: [
+                token, try wrap(embedding.weight, "token embedding"),
+                try wrap(embedding.scales, "token embedding scales"),
+                try wrap(biases, "token embedding biases"),
+            ].map { .buffer($0) },
+            outputs: [hyper], grid: (words, 1, 1), group: (min(words, 256), 1, 1))
+    }
+
+    private func encodeEmbedding(
+        _ head: Qwen4ExpMetalHeadWeights, into program: Qwen4ExpMetalProgram,
+        token: Qwen4ExpMetalSlice, streams hyper: Qwen4ExpMetalSlice
+    ) throws {
+        program.append(try embeddingDispatch(head, token: token, streams: hyper))
     }
 
     /// The final mixer of the streams, the LM head's qmv into `logits`, and mlx's argmax of
@@ -1793,9 +2480,21 @@ final class Qwen4ExpMetalDecoder {
         try appendQmv(
             program, try wrap(head.lmHead, "LM head"), rows: head.vocabulary, x: scratch.mixed,
             y: logits)
+        try appendArgmax(
+            program, scratch: scratch, logits: logits, vocabulary: head.vocabulary, token: token,
+            produced: produced, ahead: 0)
+    }
+
+    /// mlx's argmax of `logits` into `token` and, at the position `ahead` after the step's
+    /// first, into `produced`.
+    private func appendArgmax(
+        _ program: Qwen4ExpMetalProgram, scratch: Scratch, logits: Qwen4ExpMetalSlice,
+        vocabulary: Int, token: Qwen4ExpMetalSlice, produced: Qwen4ExpMetalSlice, ahead: Int
+    ) throws {
+        let d = dimensions
         // mlx's argmax runs one threadgroup over the vocabulary, 69 us; chunks then their
         // bests pick the same token in its order.
-        let n = head.vocabulary
+        let n = vocabulary
         let chunk = 1024
         let chunks = (n + chunk - 1) / chunk
         guard chunks <= 32 * 1024 else {
@@ -1822,16 +2521,79 @@ final class Qwen4ExpMetalDecoder {
         let recordPosition = record.values.firstIndex { $0.0 == 1 }!
         program.append { position in
             var record = record
-            record.values[recordPosition].1 = .int32(Int32(position))
+            record.values[recordPosition].1 = .int32(Int32(position + ahead))
             return [record]
         }
+    }
+
+    private func appendArgmaxPair(
+        _ program: Qwen4ExpMetalProgram, first: Scratch, second: Scratch,
+        logitsFirst: Qwen4ExpMetalSlice, logitsSecond: Qwen4ExpMetalSlice, vocabulary: Int,
+        tokenFirst: Qwen4ExpMetalSlice, tokenSecond: Qwen4ExpMetalSlice,
+        produced: Qwen4ExpMetalSlice
+    ) throws {
+        let d = dimensions
+        let n = vocabulary
+        let chunk = 1024
+        let chunks = (n + chunk - 1) / chunk
+        guard chunks <= 32 * 1024 else {
+            throw Qwen4ExpMetalDecoderError.unsupported("a vocabulary of \(n)")
+        }
+        let partialTemplate: [(String, Qwen4ExpTemplateArgument)] = [
+            ("T", .dtype(d.dtype)), ("N", .int(n)), ("CHUNK", .int(chunk)),
+        ]
+        let partialFirst = try custom(
+            Qwen4ExpMetalKernelSpecs.argmaxPartial, template: partialTemplate,
+            inputs: [.buffer(logitsFirst)], outputs: [first.argmaxValues, first.argmaxIndices],
+            grid: (256 * chunks, 1, 1), group: (256, 1, 1))
+        let partialSecond = try custom(
+            Qwen4ExpMetalKernelSpecs.argmaxPartial, template: partialTemplate,
+            inputs: [.buffer(logitsSecond)], outputs: [second.argmaxValues, second.argmaxIndices],
+            grid: (256 * chunks, 1, 1), group: (256, 1, 1))
+        program.appendSide([partialSecond])
+        program.append(partialFirst)
+
+        let finalFirst = try custom(
+            Qwen4ExpMetalKernelSpecs.argmaxFinal, template: [("G", .int(chunks))],
+            inputs: [
+                .buffer(first.argmaxValues.slice(0, chunks)),
+                .buffer(first.argmaxIndices.slice(0, chunks)),
+            ],
+            outputs: [tokenFirst], grid: (1024, 1, 1), group: (1024, 1, 1))
+        let finalSecond = try custom(
+            Qwen4ExpMetalKernelSpecs.argmaxFinal, template: [("G", .int(chunks))],
+            inputs: [
+                .buffer(second.argmaxValues.slice(0, chunks)),
+                .buffer(second.argmaxIndices.slice(0, chunks)),
+            ],
+            outputs: [tokenSecond], grid: (1024, 1, 1), group: (1024, 1, 1))
+        program.appendSide([finalSecond])
+        program.append(finalFirst)
+
+        let recordFirst = try custom(
+            Qwen4ExpMetalKernelSpecs.recordToken, template: [],
+            inputs: [.buffer(tokenFirst), .value(.int32(0), .int32, count: 1, rank: 0)],
+            outputs: [produced], grid: (1, 1, 1), group: (1, 1, 1))
+        let recordSecond = try custom(
+            Qwen4ExpMetalKernelSpecs.recordToken, template: [],
+            inputs: [.buffer(tokenSecond), .value(.int32(0), .int32, count: 1, rank: 0)],
+            outputs: [produced], grid: (1, 1, 1), group: (1, 1, 1))
+        let firstPos = recordFirst.values.firstIndex { $0.0 == 1 }!
+        let secondPos = recordSecond.values.firstIndex { $0.0 == 1 }!
+        program.append(stages: { position in
+            var first = recordFirst
+            var second = recordSecond
+            first.values[firstPos].1 = .int32(Int32(position))
+            second.values[secondPos].1 = .int32(Int32(position + 1))
+            return [[first, second]]
+        })
     }
 
     /// A PLE's part that reads only the tokens: the n-gram history and embedding, the key and
     /// value projections and the keys' grouped RMSNorm.
     private func encodePLETokens(
         _ ple: Qwen4ExpMetalPLEWeights, into program: Qwen4ExpMetalProgram, scratch: PLEScratch,
-        history: Qwen4ExpMetalSlice
+        history: Qwen4ExpMetalSlice, token: Qwen4ExpMetalSlice
     ) throws {
         let d = dimensions
         let t = Qwen4ExpTemplateArgument.dtype(d.dtype)
@@ -1901,7 +2663,7 @@ final class Qwen4ExpMetalDecoder {
     /// ops in mlx's order on the activation dtype.
     private func encodePLE(
         _ ple: Qwen4ExpMetalPLEWeights, into program: Qwen4ExpMetalProgram, scratch: PLEScratch,
-        conv: Qwen4ExpMetalSlice
+        conv: Qwen4ExpMetalSlice, streams hyper: Qwen4ExpMetalSlice
     ) throws {
         let d = dimensions
         let t = Qwen4ExpTemplateArgument.dtype(d.dtype)
@@ -2018,15 +2780,35 @@ final class Qwen4ExpMetalDecoder {
     private func appendMoEBlock(
         _ program: Qwen4ExpMetalProgram, _ mlp: Qwen4ExpMetalMoEBlockWeights, scratch: Scratch
     ) throws {
-        let d = dimensions
         try appendHyperConnection(
             program, mlp.connection, streams: hyperMid,
             down: scratch.mlpDown, scratch: scratch)
+        try appendMoEExperts(program, mlp, scratch: scratch, from: hyperMid, into: hyper)
+    }
+
+    /// Whether the router kernels' threadgroup arrays (`sk`, `top_v`, `lg`, and `last`) fit
+    /// the 32 KB a threadgroup has.
+    private var routerFitsThreadgroupMemory: Bool {
+        let d = dimensions
+        return ((d.experts + 3) / 4 * 4 + d.experts + d.topK) * 4 + 16 <= 32768
+    }
+
+    /// The MoE block after its hyper-connection: the streams go from `hyperMid` to `hyper`.
+    private func appendMoEExperts(
+        _ program: Qwen4ExpMetalProgram, _ mlp: Qwen4ExpMetalMoEBlockWeights, scratch: Scratch,
+        from hyperMid: Qwen4ExpMetalSlice, into hyper: Qwen4ExpMetalSlice
+    ) throws {
+        let d = dimensions
 
         // `router_topk_norm` with float logits: each score is its logit, the sum unused.
-        guard d.hidden % 128 == 0 else {
+        guard d.hidden > 0, d.intermediate > 0, d.hidden % 512 == 0, d.intermediate % 512 == 0,
+            [32, 64, 128].contains(d.groupSize),
+            d.experts > 0, d.topK > 0, d.topK <= d.experts, d.topK % 4 == 0,
+            routerFitsThreadgroupMemory
+        else {
             throw Qwen4ExpMetalDecoderError.unsupported(
-                "hidden size \(d.hidden) is not a multiple of 128")
+                "MoE sizes (hidden \(d.hidden), intermediate \(d.intermediate), \(d.topK)/\(d.experts) experts, group \(d.groupSize))"
+            )
         }
         let routerRows = 8
         let routerGroups = (d.experts + routerRows - 1) / routerRows
@@ -2089,6 +2871,94 @@ final class Qwen4ExpMetalDecoder {
                 group: (32 * (d.topK + 1), 1, 1)))
     }
 
+    /// ``appendMoEExperts`` for a pair: one router/shared-expert dispatch for both positions,
+    /// then the two routed-expert up and down dispatches without a barrier between positions.
+    private func appendMoEExpertsPair(
+        _ program: Qwen4ExpMetalProgram, _ mlp: Qwen4ExpMetalMoEBlockWeights, first: Scratch,
+        second: Scratch, fromFirst hyperMid: Qwen4ExpMetalSlice,
+        intoFirst hyper: Qwen4ExpMetalSlice,
+        fromSecond hyperMidB: Qwen4ExpMetalSlice, intoSecond hyperB: Qwen4ExpMetalSlice
+    ) throws {
+        let d = dimensions
+        guard d.hidden > 0, d.intermediate > 0, d.hidden % 512 == 0, d.intermediate % 512 == 0,
+            [32, 64, 128].contains(d.groupSize),
+            d.experts > 0, d.topK > 0, d.topK <= d.experts, d.topK % 4 == 0,
+            routerFitsThreadgroupMemory
+        else {
+            throw Qwen4ExpMetalDecoderError.unsupported(
+                "MoE sizes (hidden \(d.hidden), intermediate \(d.intermediate), \(d.topK)/\(d.experts) experts, group \(d.groupSize))"
+            )
+        }
+        let routerRows = 8
+        let routerGroups = (d.experts + routerRows - 1) / routerRows
+        let sharedGroups = (d.intermediate / 2 + 1 + routerRows - 1) / routerRows
+        let experts = mlp.experts
+        var shared = try wrap(experts.sharedGate, "shared expert gate projection")
+        shared += try wrap(experts.sharedUp, "shared expert up projection")
+        shared += try wrap(experts.sharedExpertGate, "shared expert gate")
+        program.append(
+            try custom(
+                Qwen4ExpMetalKernelSpecs.routerTopKPair,
+                template: [
+                    ("T", .dtype(d.dtype)), ("E", .int(d.experts)), ("K", .int(d.hidden)),
+                    ("TOPK", .int(d.topK)), ("ROWS", .int(routerRows)),
+                    ("I", .int(d.intermediate)), ("GS", .int(d.groupSize)),
+                    ("LOG_STRIDE", .int(max(d.experts, 16))),
+                    ("TOP_STRIDE", .int(max(d.topK, 16))),
+                    ("ACT_STRIDE", .int(max((d.topK + 1) * d.intermediate, 16))),
+                ],
+                inputs: ([first.mixed, try wrap(mlp.router, "router")] + shared).map {
+                    .buffer($0)
+                },
+                outputs: [
+                    first.logits, first.indices, first.scores, first.arrivals,
+                    first.activations, first.sharedGate,
+                ],
+                grid: (32 * routerRows * (routerGroups + sharedGroups), 1, 1),
+                group: (32 * routerRows, 1, 1)))
+
+        let units = d.topK * d.intermediate / 2
+        let expertGate = try wrap(experts.gate, "expert gate")
+        let expertUp = try wrap(experts.up, "expert up")
+        let upTemplate: [(String, Qwen4ExpTemplateArgument)] = [
+            ("T", .dtype(d.dtype)), ("K", .int(d.topK)), ("D", .int(d.hidden)),
+            ("I", .int(d.intermediate)), ("GS", .int(d.groupSize)),
+        ]
+        func makeUp(_ scratch: Scratch) throws -> Qwen4ExpMetalDispatch {
+            let upInputs = [scratch.mixed, scratch.indices] + expertGate + expertUp + shared
+            return try custom(
+                Qwen4ExpKernelSpecs.moeExpertsUp, template: upTemplate,
+                inputs: upInputs.map { .buffer($0) },
+                outputs: [scratch.activations, scratch.sharedGate],
+                grid: (64 * ((units + 1) / 2), 1, 1), group: (64, 1, 1))
+        }
+        program.appendSide([try makeUp(second)])
+        program.append(try makeUp(first))
+
+        let expertDown = try wrap(experts.down, "expert down")
+        let sharedDown = try wrap(experts.sharedDown, "shared expert down projection")
+        let features = 1
+        let downTemplate: [(String, Qwen4ExpTemplateArgument)] = [
+            ("T", .dtype(d.dtype)), ("K", .int(d.topK)), ("D", .int(d.hidden)),
+            ("I", .int(d.intermediate)), ("GS", .int(d.groupSize)),
+            ("G", .int(d.streams)), ("F", .int(features)),
+        ]
+        func makeDown(
+            _ scratch: Scratch, from mid: Qwen4ExpMetalSlice, into out: Qwen4ExpMetalSlice
+        ) throws -> Qwen4ExpMetalDispatch {
+            let downInputs =
+                [scratch.activations, scratch.sharedGate, scratch.indices, scratch.scores]
+                + expertDown + sharedDown + [mid, scratch.mlpDown.slice(d.lowrank, d.streams)]
+            return try custom(
+                Qwen4ExpMetalKernelSpecs.expertsDown, template: downTemplate,
+                inputs: downInputs.map { .buffer($0) }, outputs: [out],
+                grid: (32 * (d.topK + 1) * (d.hidden / features), 1, 1),
+                group: (32 * (d.topK + 1), 1, 1))
+        }
+        program.appendSide([try makeDown(second, from: hyperMidB, into: hyperB)])
+        program.append(try makeDown(first, from: hyperMid, into: hyper))
+    }
+
     /// A full-attention layer as a decode step runs it: the hyper-connection, the fused input
     /// projection, the query and key norms and RoPE, the cache appends, then attention over
     /// every key while they fit the indexer budget, else over the keys of the blocks the QSA
@@ -2098,14 +2968,29 @@ final class Qwen4ExpMetalDecoder {
         scratch: Scratch, slot: Int
     ) throws {
         let d = dimensions
-        let t = Qwen4ExpTemplateArgument.dtype(d.dtype)
         try appendHyperConnection(
             program, layer.attentionConnection, streams: hyper,
             down: scratch.attentionDown, scratch: scratch)
-        let projected = scratch.attentionProjected
         try appendQmv(
             program, try wrap(layer.inProjection, "attention input projection"),
-            rows: d.attentionProjected, x: scratch.mixed, y: projected)
+            rows: d.attentionProjected, x: scratch.mixed, y: scratch.attentionProjected)
+        try appendAttention(program, layer, scratch: scratch, slot: slot, ahead: 0)
+        try appendQmv(
+            program, try wrap(layer.outProjection, "attention output projection"),
+            rows: d.hidden, x: scratch.attentionGated, y: scratch.attended,
+            inject: attentionInject(scratch))
+        try appendMoEBlock(program, layer.mlp, scratch: scratch)
+    }
+
+    private func attentionBuilder(
+        _ layer: Qwen4ExpMetalAttentionLayerWeights, scratch: Scratch, slot: Int
+    ) throws -> (
+        prepare: Qwen4ExpMetalDispatch, preparePosition: Int,
+        run: (Int, inout Int) -> [Qwen4ExpMetalDispatch]
+    ) {
+        let d = dimensions
+        let t = Qwen4ExpTemplateArgument.dtype(d.dtype)
+        let projected = scratch.attentionProjected
         let queryGate = projected.slice(0, 2 * d.queryDim)
         let keySource = projected.slice(2 * d.queryDim, d.kvDim)
         let valueSource = projected.slice(2 * d.queryDim + d.kvDim, d.kvDim)
@@ -2143,27 +3028,83 @@ final class Qwen4ExpMetalDecoder {
             outputs: [scratch.queries, keys, values, indexerKeys],
             grid: ((d.heads + d.kvHeads) * d.headDim / 4, 1, 1), group: (d.headDim / 4, 1, 1))
         let preparePosition = prepare.values.firstIndex { $0.0 == 7 }!
-        program.append { position in
-            var prepare = prepare
-            prepare.values[preparePosition].1 = .int32(Int32(position))
-            return [prepare]
-        }
-
         let attention = try attentionDispatches(
             scratch: scratch, queryGate: queryGate, keys: keys, values: values,
             indexerKeys: indexerKeys,
             pooled: pooled, indexerQuerySource: indexerQuerySource,
             indexerQueryNorm: indexerQueryNorm, indexerKeyNorm: indexerKeyNorm,
             normEps: layer.normEps)
-        program.append { [unowned self] position in
-            attention(position, &self.pooledCounts[slot])
-        }
+        return (prepare, preparePosition, attention)
+    }
 
-        try appendQmv(
-            program, try wrap(layer.outProjection, "attention output projection"),
-            rows: d.hidden, x: scratch.attentionGated, y: scratch.attended,
-            inject: attentionInject(scratch))
-        try appendMoEBlock(program, layer.mlp, scratch: scratch)
+    /// An attention layer between its projections, from `scratch.attentionProjected` to
+    /// `scratch.attentionGated`, for the token `ahead` positions after the step's first.
+    private func appendAttention(
+        _ program: Qwen4ExpMetalProgram, _ layer: Qwen4ExpMetalAttentionLayerWeights,
+        scratch: Scratch, slot: Int, ahead: Int
+    ) throws {
+        let built = try attentionBuilder(layer, scratch: scratch, slot: slot)
+        program.append { position in
+            var prepare = built.prepare
+            prepare.values[built.preparePosition].1 = .int32(Int32(position + ahead))
+            return [prepare]
+        }
+        program.append { [unowned self] position in
+            if ahead > 0 { self.pooledBeforeSecond[slot] = self.pooledCounts[slot] }
+            return built.run(position + ahead, &self.pooledCounts[slot])
+        }
+    }
+
+    /// Both positions of an attention layer between its projections: prepare writes disjoint
+    /// cache rows `position` and `position + 1` together, and once both rows are stored the
+    /// first position (bounded by `position + 1`) and the second (`position + 2`) run their
+    /// matching attention or QSA stages side by side without barriers between positions.
+    private func appendAttentionPair(
+        _ program: Qwen4ExpMetalProgram, _ layer: Qwen4ExpMetalAttentionLayerWeights,
+        first: Scratch, second: Scratch, slot: Int
+    ) throws {
+        let firstSteps = try attentionBuilder(layer, scratch: first, slot: slot)
+        let secondSteps = try attentionBuilder(layer, scratch: second, slot: slot)
+        let budget = dimensions.indexerBudget
+        program.append(stages: { [unowned self] position in
+            var prepare0 = firstSteps.prepare
+            prepare0.values[firstSteps.preparePosition].1 = .int32(Int32(position))
+            var prepare1 = secondSteps.prepare
+            prepare1.values[secondSteps.preparePosition].1 = .int32(Int32(position + 1))
+
+            let d0 = firstSteps.run(position, &self.pooledCounts[slot])
+            self.pooledBeforeSecond[slot] = self.pooledCounts[slot]
+            let d1 = secondSteps.run(position + 1, &self.pooledCounts[slot])
+
+            var stages = [[Qwen4ExpMetalDispatch]]()
+            stages.reserveCapacity(1 + d0.count + d1.count)
+            stages.append([prepare0, prepare1])
+            let bothShort = position + 2 <= budget
+            let bothQSA = position + 1 > budget
+            if bothShort, d0.count == d1.count {
+                for (a, b) in zip(d0, d1) { stages.append([a, b]) }
+                return stages
+            }
+            if bothQSA {
+                let qsaCount = 7
+                precondition(d0.count >= qsaCount && d1.count >= qsaCount)
+                let p0 = d0.dropLast(qsaCount)
+                let p1 = d1.dropLast(qsaCount)
+                let q0 = d0.suffix(qsaCount)
+                let q1 = d1.suffix(qsaCount)
+                if p0.count == p1.count {
+                    for (a, b) in zip(p0, p1) { stages.append([a, b]) }
+                } else {
+                    for a in p0 { stages.append([a]) }
+                    for b in p1 { stages.append([b]) }
+                }
+                for (a, b) in zip(q0, q1) { stages.append([a, b]) }
+                return stages
+            }
+            for a in d0 { stages.append([a]) }
+            for b in d1 { stages.append([b]) }
+            return stages
+        })
     }
 
     /// The attention of the token at a position into `scratch.attentionOut`, as
@@ -2535,14 +3476,18 @@ enum Qwen4ExpMetalKernelSpecs {
                     uint arrived = atomic_fetch_add_explicit(
                         (device atomic_uint*)counter, 1u, memory_order_relaxed);
                     last = arrived == RT - 1;
+                    if (last) {
+                        atomic_thread_fence(
+                            mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                 if (!last) return;
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 
                 // router_topk_norm's 64-bit key (monotone value, then the smaller index) as a
                 // 32-bit monotone value with the index compared on a tie.
-                threadgroup uint sk[E];
+                constexpr uint EP = ((E + 3) / 4) * 4;
+                alignas(16) threadgroup uint sk[EP];
                 threadgroup float top_v[TOPK];
                 threadgroup float lg[E];
                 for (uint e = t; e < E; e += THREADS) {
@@ -2552,6 +3497,9 @@ enum Qwen4ExpMetalKernelSpecs {
                     uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
                     sk[e] = isnan(v) ? 0xFFFFFFFFu : (b ^ ((uint)(((int)b) >> 31) | 0x80000000u));
                 }
+                for (uint e = E + t; e < EP; e += THREADS) {
+                    sk[e] = 0u;
+                }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint e = t; e < E; e += THREADS) {
                     uint key = sk[e];
@@ -2559,9 +3507,9 @@ enum Qwen4ExpMetalKernelSpecs {
                     for (uint j = 0; j < E; j += 4) {
                         uint4 k4 = *(threadgroup const uint4*)(sk + j);
                         above += (k4.x > key || (k4.x == key && j < e)) ? 1u : 0u;
-                        above += (k4.y > key || (k4.y == key && j + 1 < e)) ? 1u : 0u;
-                        above += (k4.z > key || (k4.z == key && j + 2 < e)) ? 1u : 0u;
-                        above += (k4.w > key || (k4.w == key && j + 3 < e)) ? 1u : 0u;
+                        above += (j + 1 < E && (k4.y > key || (k4.y == key && j + 1 < e))) ? 1u : 0u;
+                        above += (j + 2 < E && (k4.z > key || (k4.z == key && j + 2 < e))) ? 1u : 0u;
+                        above += (j + 3 < E && (k4.w > key || (k4.w == key && j + 3 < e))) ? 1u : 0u;
                     }
                     if (above < TOPK) {
                         top_v[above] = lg[e];
@@ -2574,6 +3522,376 @@ enum Qwen4ExpMetalKernelSpecs {
                     atomic_store_explicit((device atomic_uint*)counter, 0u, memory_order_relaxed);
                 }
             """, header: Qwen4ExpKernelSpecs.moeExpertsUp.header)
+
+    /// ``routerTopK`` for two positions: reads the router and shared-expert gate/up weights once
+    /// for `x` and `x + K` and ranks each position's top-k logits with the same arithmetic.
+    static let routerTopKPair = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_router_topk_pair",
+        inputNames: [
+            "x", "w", "shw", "shs", "shb", "suw", "sus", "sub", "sgw", "sgs", "sgb",
+        ],
+        outputNames: ["logits", "inds", "scores", "counter", "act", "shared_gate"],
+        source: """
+                constexpr int CH = K / 128;
+                constexpr uint THREADS = ROWS * 32;
+                constexpr uint RT = (E + ROWS - 1) / ROWS;
+                uint lane = thread_index_in_simdgroup;
+                uint t = thread_position_in_threadgroup.x;
+                if (threadgroup_position_in_grid.x >= RT) {
+                    constexpr int V = 16;
+                    constexpr int BLOCK = V * 32;
+                    constexpr int D = K;
+                    int unit = (threadgroup_position_in_grid.x - RT) * ROWS + simdgroup_index_in_threadgroup;
+                    if (unit > I / 2) return;
+                    thread float x0[V];
+                    thread float x1[V];
+                    if (unit == I / 2) {
+                        float r0 = 0, r1 = 0;
+                        #pragma unroll
+                        for (int k = 0; k < D; k += BLOCK) {
+                            float s0 = load_vector4_from<T, V>(x + k + lane * V, x0);
+                            float s1 = load_vector4_from<T, V>(x + D + k + lane * V, x1);
+                            int g = (k + lane * V) / GS;
+                            const device uint8_t* gw = (const device uint8_t*)sgw + (k + lane * V) / 2;
+                            float sc = float(sgs[g]);
+                            float bi = float(sgb[g]);
+                            r0 += qdot4<V>(gw, x0, sc, bi, s0);
+                            r1 += qdot4<V>(gw, x1, sc, bi, s1);
+                        }
+                        r0 = simd_sum(r0);
+                        r1 = simd_sum(r1);
+                        if (lane == 0) {
+                            shared_gate[0] = static_cast<T>(r0);
+                            shared_gate[16] = static_cast<T>(r1);
+                        }
+                        return;
+                    }
+                    int i = unit * 2;
+                    long srow = long(i);
+                    const device uint8_t* gw0 = (const device uint8_t*)shw + srow * (D / 2);
+                    const device uint8_t* uw0 = (const device uint8_t*)suw + srow * (D / 2);
+                    const device T* gs0 = shs + srow * (D / GS);
+                    const device T* gb0 = shb + srow * (D / GS);
+                    const device T* us0 = sus + srow * (D / GS);
+                    const device T* ub0 = sub + srow * (D / GS);
+                    constexpr int RW = D / 2;
+                    constexpr int RG = D / GS;
+                    float g0a = 0, g1a = 0, u0a = 0, u1a = 0;
+                    float g0b = 0, g1b = 0, u0b = 0, u1b = 0;
+                    #pragma unroll
+                    for (int k = 0; k < D; k += BLOCK) {
+                        float s0 = load_vector4_from<T, V>(x + k + lane * V, x0);
+                        float s1 = load_vector4_from<T, V>(x + D + k + lane * V, x1);
+                        int g = (k + lane * V) / GS;
+                        int o = (k + lane * V) / 2;
+                        float gs_0 = float(gs0[g]), gb_0 = float(gb0[g]);
+                        float gs_1 = float(gs0[RG + g]), gb_1 = float(gb0[RG + g]);
+                        float us_0 = float(us0[g]), ub_0 = float(ub0[g]);
+                        float us_1 = float(us0[RG + g]), ub_1 = float(ub0[RG + g]);
+                        g0a += qdot4<V>(gw0 + o, x0, gs_0, gb_0, s0);
+                        g1a += qdot4<V>(gw0 + RW + o, x0, gs_1, gb_1, s0);
+                        u0a += qdot4<V>(uw0 + o, x0, us_0, ub_0, s0);
+                        u1a += qdot4<V>(uw0 + RW + o, x0, us_1, ub_1, s0);
+                        g0b += qdot4<V>(gw0 + o, x1, gs_0, gb_0, s1);
+                        g1b += qdot4<V>(gw0 + RW + o, x1, gs_1, gb_1, s1);
+                        u0b += qdot4<V>(uw0 + o, x1, us_0, ub_0, s1);
+                        u1b += qdot4<V>(uw0 + RW + o, x1, us_1, ub_1, s1);
+                    }
+                    g0a = simd_sum(g0a);
+                    g1a = simd_sum(g1a);
+                    u0a = simd_sum(u0a);
+                    u1a = simd_sum(u1a);
+                    g0b = simd_sum(g0b);
+                    g1b = simd_sum(g1b);
+                    u0b = simd_sum(u0b);
+                    u1b = simd_sum(u1b);
+                    if (lane == 0) {
+                        #pragma clang fp contract(off)
+                        T a0 = static_cast<T>(g0a);
+                        T b0 = static_cast<T>(u0a);
+                        act[TOPK * I + i] = (a0 * mlx_sigmoid(a0)) * b0;
+                        T c0 = static_cast<T>(g1a);
+                        T d0 = static_cast<T>(u1a);
+                        act[TOPK * I + i + 1] = (c0 * mlx_sigmoid(c0)) * d0;
+                        T a1 = static_cast<T>(g0b);
+                        T b1 = static_cast<T>(u0b);
+                        act[ACT_STRIDE + TOPK * I + i] = (a1 * mlx_sigmoid(a1)) * b1;
+                        T c1 = static_cast<T>(g1b);
+                        T d1 = static_cast<T>(u1b);
+                        act[ACT_STRIDE + TOPK * I + i + 1] = (c1 * mlx_sigmoid(c1)) * d1;
+                    }
+                    return;
+                }
+                uint row = threadgroup_position_in_grid.x * ROWS + simdgroup_index_in_threadgroup;
+                if (row < E) {
+                    const device vec<T, 4>* wr = (const device vec<T, 4>*)(w + long(row) * K + lane * 4);
+                    const device vec<T, 4>* xr0 = (const device vec<T, 4>*)(x + lane * 4);
+                    const device vec<T, 4>* xr1 = (const device vec<T, 4>*)(x + K + lane * 4);
+                    vec<T, 4> wv[CH];
+                    #pragma unroll
+                    for (int j = 0; j < CH; j++) {
+                        wv[j] = wr[j * 32];
+                    }
+                    float r0 = 0, r1 = 0;
+                    #pragma unroll
+                    for (int j = 0; j < CH; j++) {
+                        vec<T, 4> x0j = xr0[j * 32];
+                        vec<T, 4> x1j = xr1[j * 32];
+                        for (int i = 0; i < 4; i++) {
+                            float wf = static_cast<float>(wv[j][i]);
+                            r0 += wf * static_cast<float>(x0j[i]);
+                            r1 += wf * static_cast<float>(x1j[i]);
+                        }
+                    }
+                    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                        r0 += simd_shuffle_down(r0, sn);
+                        r1 += simd_shuffle_down(r1, sn);
+                    }
+                    if (lane == 0) {
+                        atomic_store_explicit(
+                            (device atomic<float>*)(logits + row), r0, memory_order_relaxed);
+                        atomic_store_explicit(
+                            (device atomic<float>*)(logits + LOG_STRIDE + row), r1,
+                            memory_order_relaxed);
+                    }
+                }
+                threadgroup bool last;
+                threadgroup_barrier(mem_flags::mem_device);
+                if (t == 0) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    uint arrived = atomic_fetch_add_explicit(
+                        (device atomic_uint*)counter, 1u, memory_order_relaxed);
+                    last = arrived == RT - 1;
+                    if (last) {
+                        atomic_thread_fence(
+                            mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if (!last) return;
+
+                constexpr uint EP = ((E + 3) / 4) * 4;
+                alignas(16) threadgroup uint sk[EP];
+                threadgroup float top_v[TOPK];
+                threadgroup float lg[E];
+                for (int p = 0; p < 2; p++) {
+                    device float* p_logits = logits + p * LOG_STRIDE;
+                    device uint* p_inds = inds + p * TOP_STRIDE;
+                    device float* p_scores = scores + p * TOP_STRIDE;
+                    for (uint e = t; e < E; e += THREADS) {
+                        float v = atomic_load_explicit(
+                            (device atomic<float>*)(p_logits + e), memory_order_relaxed);
+                        lg[e] = v;
+                        uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
+                        sk[e] = isnan(v) ? 0xFFFFFFFFu : (b ^ ((uint)(((int)b) >> 31) | 0x80000000u));
+                    }
+                    for (uint e = E + t; e < EP; e += THREADS) {
+                        sk[e] = 0u;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint e = t; e < E; e += THREADS) {
+                        uint key = sk[e];
+                        uint above = 0;
+                        for (uint j = 0; j < E; j += 4) {
+                            uint4 k4 = *(threadgroup const uint4*)(sk + j);
+                            above += (k4.x > key || (k4.x == key && j < e)) ? 1u : 0u;
+                            above += (j + 1 < E && (k4.y > key || (k4.y == key && j + 1 < e))) ? 1u : 0u;
+                            above += (j + 2 < E && (k4.z > key || (k4.z == key && j + 2 < e))) ? 1u : 0u;
+                            above += (j + 3 < E && (k4.w > key || (k4.w == key && j + 3 < e))) ? 1u : 0u;
+                        }
+                        if (above < TOPK) {
+                            top_v[above] = lg[e];
+                            p_inds[above] = e;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (t == 0) {
+                        for (int q = 0; q < TOPK; ++q) p_scores[q] = top_v[q];
+                    }
+                    if (p == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (t == 0) {
+                    atomic_store_explicit((device atomic_uint*)counter, 0u, memory_order_relaxed);
+                }
+            """, header: Qwen4ExpKernelSpecs.moeExpertsUp.header)
+
+    /// ``Qwen4ExpKernelSpecs.gatedDeltaNet`` for two consecutive positions whose fused input
+    /// projections sit `P_STRIDE` values apart: the recurrent state stays in registers across
+    /// both positions, while the conv state after the first goes to `conv1` and the conv state
+    /// after the second goes through `conv_temp` back into `conv0` once every value head has
+    /// read `conv0`.
+    static let gatedDeltaNetPair = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_gated_delta_net_pair",
+        inputNames: ["proj", "conv_w", "a_log", "dt_bias", "norm_w", "scales", "params"],
+        outputNames: ["y", "conv0", "conv1", "conv_temp", "state0", "state1", "counter"],
+        source: """
+                constexpr int C = 2 * HK * DK + HV * DV;
+                constexpr int R = HV / HK;
+                constexpr int NPT = DK / 32;
+                constexpr int ROWS = DV / 32;
+                uint h = threadgroup_position_in_grid.x;
+                uint kh = h / R;
+                uint tid = thread_position_in_threadgroup.x;
+                uint lane = thread_index_in_simdgroup;
+                uint sg = simdgroup_index_in_threadgroup;
+
+                threadgroup T raw[2 * DK + DV];
+                threadgroup float qf[DK];
+                threadgroup float kf[DK];
+                threadgroup float gb[2];
+                threadgroup T yt[DV];
+
+                int c = tid < DK ? kh * DK + tid
+                    : tid < 2 * DK ? HK * DK + kh * DK + (tid - DK)
+                                   : 2 * HK * DK + h * DV + (tid - 2 * DK);
+                bool channel = tid < 2 * DK + DV;
+                bool stores = channel && (tid >= 2 * DK || h % R == 0);
+
+                float state[ROWS][NPT];
+                for (int i = 0; i < ROWS; i++) {
+                    const device float* is = state0 + (h * DV + sg + 32 * i) * DK;
+                    for (int n = 0; n < NPT; ++n) state[i][n] = is[NPT * lane + n];
+                }
+                T dt_bias_h = dt_bias[h];
+                T a_log_h = a_log[h];
+                T nw[DV / 32];
+                if (sg == 0) {
+                    for (int i = 0; i < DV / 32; i++) nw[i] = norm_w[lane * (DV / 32) + i];
+                }
+
+                for (int t = 0; t < 2; t++) {
+                    const device T* pt = proj + t * P_STRIDE;
+                    T a_t = pt[C + HV * DV + HV + h];
+                    T b_t = pt[C + HV * DV + h];
+                    T zt[DV / 32];
+                    if (sg == 0) {
+                        for (int i = 0; i < DV / 32; i++) {
+                            zt[i] = pt[C + h * DV + lane * (DV / 32) + i];
+                        }
+                    }
+                    if (channel) {
+                        float acc = 0.0;
+                        for (int j = 0; j < KS; j++) {
+                            int row = t + j;
+                            T x = row < KS - 1
+                                ? conv0[row * C + c]
+                                : proj[(row - (KS - 1)) * P_STRIDE + c];
+                            acc += static_cast<float>(x) * conv_w[c * KS + j];
+                        }
+                        T conv = static_cast<T>(acc);
+                        raw[tid] = conv * mlx_sigmoid(conv);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (sg < 2) {
+                        const threadgroup T* x = raw + sg * DK;
+                        float acc = 0;
+                        float xs[DK / 32];
+                        for (int i = 0; i < DK / 32; i++) {
+                            xs[i] = x[lane * (DK / 32) + i];
+                            acc += xs[i] * xs[i];
+                        }
+                        acc = simd_sum(acc);
+                        float inv = metal::precise::rsqrt(
+                            simd_sum(lane == 0 ? acc : 0.0f) / DK + params[0]);
+                        T scale = static_cast<T>(scales[sg]);
+                        threadgroup float* out = sg == 0 ? qf : kf;
+                        for (int i = 0; i < DK / 32; i++) {
+                            out[lane * (DK / 32) + i] =
+                                static_cast<float>(scale * static_cast<T>(xs[i] * inv));
+                        }
+                    } else if (sg == 2 && lane == 0) {
+                        T sp = mlx_logaddexp(static_cast<T>(a_t + dt_bias_h), static_cast<T>(0));
+                        gb[0] = metal::precise::exp(
+                            -metal::precise::exp(static_cast<float>(a_log_h))
+                                * static_cast<float>(sp));
+                        gb[1] = static_cast<float>(mlx_sigmoid(b_t));
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    float g = gb[0];
+                    float beta = gb[1];
+                    for (int i = 0; i < ROWS; i++) {
+                        int r = sg + 32 * i;
+                        float kv_mem = 0.0f;
+                        for (int n = 0; n < NPT; ++n) {
+                            state[i][n] = state[i][n] * g;
+                            kv_mem += state[i][n] * kf[NPT * lane + n];
+                        }
+                        kv_mem = simd_sum(kv_mem);
+                        auto delta = (static_cast<float>(raw[2 * DK + r]) - kv_mem) * beta;
+                        float out = 0.0f;
+                        for (int n = 0; n < NPT; ++n) {
+                            state[i][n] = state[i][n] + kf[NPT * lane + n] * delta;
+                            out += state[i][n] * qf[NPT * lane + n];
+                        }
+                        out = simd_sum(out);
+                        if (lane == 0) yt[r] = static_cast<T>(out);
+                        if (t == 0) {
+                            device float* cs = state0 + (h * DV + r) * DK;
+                            for (int n = 0; n < NPT; ++n) cs[NPT * lane + n] = state[i][n];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (sg == 0) {
+                        float acc = 0;
+                        for (int i = 0; i < DV / 32; i++) {
+                            float x = yt[lane * (DV / 32) + i];
+                            acc += x * x;
+                        }
+                        acc = simd_sum(acc);
+                        float inv = metal::precise::rsqrt(
+                            simd_sum(lane == 0 ? acc : 0.0f) / DV + params[1]);
+                        for (int i = 0; i < DV / 32; i++) {
+                            int r = lane * (DV / 32) + i;
+                            T o = nw[i] * static_cast<T>(static_cast<float>(yt[r]) * inv);
+                            float zg = mlx_sigmoid(static_cast<float>(zt[i]));
+                            y[t * Y_STRIDE + h * DV + r] =
+                                static_cast<T>(static_cast<float>(o) * zg);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                for (int i = 0; i < ROWS; i++) {
+                    device float* os = state1 + (h * DV + sg + 32 * i) * DK;
+                    for (int n = 0; n < NPT; ++n) os[NPT * lane + n] = state[i][n];
+                }
+                if (stores) {
+                    for (int j = 0; j < KS - 1; j++) {
+                        int r1 = 1 + j;
+                        conv1[j * C + c] = r1 < KS - 1
+                            ? conv0[r1 * C + c]
+                            : proj[(r1 - (KS - 1)) * P_STRIDE + c];
+                        int r2 = 2 + j;
+                        conv_temp[j * C + c] = r2 < KS - 1
+                            ? conv0[r2 * C + c]
+                            : proj[(r2 - (KS - 1)) * P_STRIDE + c];
+                    }
+                }
+                threadgroup bool last;
+                threadgroup_barrier(mem_flags::mem_device);
+                if (tid == 0) {
+                    atomic_thread_fence(
+                        mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    uint arrived = atomic_fetch_add_explicit(
+                        (device atomic_uint*)counter, 1u, memory_order_relaxed);
+                    last = arrived == uint(HV - 1);
+                    if (last) {
+                        atomic_thread_fence(
+                            mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if (!last) return;
+                for (int idx = int(tid); idx < (KS - 1) * C; idx += int(threads_per_threadgroup.x)) {
+                    conv0[idx] = conv_temp[idx];
+                }
+                if (tid == 0) {
+                    atomic_store_explicit((device atomic_uint*)counter, 0u, memory_order_relaxed);
+                }
+            """, header: Qwen4ExpKernelSpecs.gatedDeltaNet.header)
 
     /// mlx's `ArgMax` order (kernels/arg_reduce.metal): a NaN above everything, the first
     /// NaN first, else the larger value, the smaller index on a tie. A total order, so any
@@ -2706,6 +4024,100 @@ enum Qwen4ExpMetalKernelSpecs {
     /// hyper-connection inject kernel rounds them, into `hyper`:
     /// h + y * (2 * sigmoid(inject / G)), per stream.
     static let qmvInject = qmvSpec(injecting: true)
+
+    /// ``hyperConnectionUp`` with a row of threadgroups a position, a position's
+    /// values `DS`, `G * D` and `D` after the one before in `down`, `normed` and `mixed`.
+    static let hyperConnectionUpPair = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_hyper_connection_up_pair",
+        inputNames: hyperConnectionUp.inputNames, outputNames: hyperConnectionUp.outputNames,
+        source: """
+                {
+                    uint token = threadgroup_position_in_grid.y;
+                    down += token * DS;
+                    normed += token * (G * D);
+                    mixed += token * D;
+                }
+
+            """ + hyperConnectionUp.source, header: hyperConnectionUp.header)
+
+    /// ``qmv`` and ``qmvInject`` for two positions, the second's `x`, `y`, streams
+    /// and inject logits `K`, `N`, `G * N` and `LS` values after the first's: every block of
+    /// a row's weights goes into both positions' sums, each as its own kernel adds it.
+    static let qmvPair = qmvPairSpec(injecting: false)
+    static let qmvInjectPair = qmvPairSpec(injecting: true)
+
+    private static func qmvPairSpec(injecting: Bool) -> Qwen4ExpKernelSpec {
+        func store(_ p: Int) -> String {
+            injecting
+                ? """
+                        if (lane < G && row <= last_row) {
+                            #pragma clang fp contract(off)
+                            T yv = static_cast<T>(sum);
+                            if (lane == 0) y[\(p) * N + out_row + row] = yv;
+                            T scale = static_cast<T>(2)
+                                * mlx_sigmoid(inject[\(p) * LS + lane] / static_cast<T>(G));
+                            int k = \(p) * G * N + lane * N + out_row + row;
+                            hyper[k] = static_cast<T>((h[k] + yv * scale));
+                        }
+                """
+                : """
+                        if (lane == 0 && row <= last_row) {
+                            y[\(p) * N + out_row + row] = static_cast<T>(sum);
+                        }
+                """
+        }
+        return Qwen4ExpKernelSpec(
+            name: injecting ? "qwen4_exp_metal_qmv_inject_pair" : "qwen4_exp_metal_qmv_pair",
+            inputNames: ["w", "scales", "biases", "x"] + (injecting ? ["h", "inject"] : []),
+            outputNames: ["y"] + (injecting ? ["hyper"] : []),
+            source: """
+                    constexpr int V = 16;
+                    constexpr int BLOCK = V * 32;
+                    constexpr int IN_W = K / 2;
+                    constexpr int IN_G = K / GS;
+                    uint lane = thread_index_in_simdgroup;
+                    uint sg = simdgroup_index_in_threadgroup;
+                    int out_row = (threadgroup_position_in_grid.x * S + sg) * R;
+                    if (out_row >= N) return;
+                    int last_row = min(R - 1, N - 1 - out_row);
+                    const device uint8_t* ws = (const device uint8_t*)w + out_row * IN_W + lane * 8;
+                    const device T* sl = scales + out_row * IN_G + lane / (GS / V);
+                    const device T* bl = biases + out_row * IN_G + lane / (GS / V);
+                    const device T* xl = x + lane * V;
+                    thread float x0[V];
+                    thread float x1[V];
+                    float r0[R];
+                    float r1[R];
+                    for (int row = 0; row < R; row++) { r0[row] = 0; r1[row] = 0; }
+                    #pragma unroll
+                    for (int k = 0; k < K; k += BLOCK) {
+                        float s0 = load_vector4_from<T, V>(xl, x0);
+                        float s1 = load_vector4_from<T, V>(xl + K, x1);
+                        for (int row = 0; row < R; row++) {
+                            int src = min(row, last_row);
+                            const device uint8_t* wr = ws + src * IN_W;
+                            float scale = float(sl[src * IN_G]);
+                            float bias = float(bl[src * IN_G]);
+                            r0[row] += qdot4<V>(wr, x0, scale, bias, s0);
+                            r1[row] += qdot4<V>(wr, x1, scale, bias, s1);
+                        }
+                        ws += BLOCK / 2;
+                        sl += BLOCK / GS;
+                        bl += BLOCK / GS;
+                        xl += BLOCK;
+                    }
+                    for (int row = 0; row < R; row++) {
+                        {
+                            float sum = simd_sum(r0[row]);
+                    \(store(0))
+                        }
+                        {
+                            float sum = simd_sum(r1[row]);
+                    \(store(1))
+                        }
+                    }
+                """, header: Qwen4ExpKernelSpecs.qmv.header)
+    }
 
     private static func qmvSpec(injecting: Bool) -> Qwen4ExpKernelSpec {
         let store =
@@ -2862,6 +4274,36 @@ enum Qwen4ExpMetalKernelSpecs {
                     out[qs * D + f0 + r] = hy + y * scale;
                 }
             """, header: Qwen4ExpKernelSpecs.moeExpertsDown.header)
+
+    /// After a pair, the second position's token in place of the first's when the
+    /// first produced the proposal.
+    static let commitToken = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_commit_token", inputNames: ["second", "proposal"],
+        outputNames: ["token"],
+        source: """
+                if (token[0] == proposal) token[0] = second[0];
+            """)
+
+    /// The token a position produced back into the token the next step decodes.
+    static let restoreToken = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_restore_token", inputNames: ["tokens", "pos"],
+        outputNames: ["token"],
+        source: """
+                token[0] = tokens[pos];
+            """)
+
+    static let copyValues = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_copy", inputNames: ["source"], outputNames: ["target"],
+        source: """
+                target[thread_position_in_grid.x] = source[thread_position_in_grid.x];
+            """)
+
+    /// A token from the command stream into the buffer a step reads it from.
+    static let storeToken = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_store_token", inputNames: ["value"], outputNames: ["token"],
+        source: """
+                token[0] = value;
+            """)
 
     /// The step's token into the tokens the decoder produced, at the step's position.
     static let recordToken = Qwen4ExpKernelSpec(

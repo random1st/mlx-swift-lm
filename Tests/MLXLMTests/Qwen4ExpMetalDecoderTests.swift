@@ -125,7 +125,7 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
             eval(expected)
 
             decoder.setStreams(streams)
-            decoder.step()
+            try decoder.step()
             XCTAssertTrue(Self.bitEqual(decoder.streams(), expected), "streams, token \(token)")
             for (slot, index) in Self.linearLayers.enumerated() {
                 let layerCache = try XCTUnwrap(cache[index] as? MambaCache)
@@ -163,7 +163,7 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
         for step in 0 ..< 6 {
             let logits = model(MLXArray([Int32(token)]).reshaped(1, 1), cache: cache)
             let expected = argMax(logits, axis: -1).item(Int.self)
-            decoder.step()
+            try decoder.step()
             XCTAssertTrue(Self.bitEqual(decoder.logits(), logits), "logits, step \(step)")
             XCTAssertEqual(decoder.nextToken(), expected, "token, step \(step)")
             token = expected
@@ -399,6 +399,21 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
             "query, key and copied values that differ, of \(total) normed values")
     }
 
+    /// A weight is wrapped without a copy only where the kernels can read it four elements
+    /// at a time: a view one element into an allocation is not, one four elements in is.
+    func testWrapRejectsAMisalignedView() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for dtype in [DType.bfloat16, .float32, .uint32] {
+            let whole = MLXArray.zeros([64], dtype: dtype)
+            let odd = whole[1...]
+            let even = whole[4...]
+            eval(whole, odd, even)
+            XCTAssertNotNil(device.qwen4ExpWrap(whole), "\(dtype)")
+            XCTAssertNil(device.qwen4ExpWrap(odd), "\(dtype)")
+            XCTAssertNotNil(device.qwen4ExpWrap(even), "\(dtype)")
+        }
+    }
+
     /// The decoder's two-pass argmax against mlx's over the released vocabulary: random
     /// logits, the maximum repeated in two chunks (the first wins), and NaNs (the first NaN
     /// wins, as mlx ranks them).
@@ -473,7 +488,7 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
 
             decoder.setStreams(streams)
             decoder.setToken(token)
-            decoder.step()
+            try decoder.step()
             XCTAssertTrue(Self.bitEqual(decoder.streams(), expected), "streams, token \(step)")
             let state = decoder.linearState(0)
             XCTAssertTrue(
@@ -508,7 +523,7 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
 
         func metal() throws -> Double {
             let start = Date()
-            var last: MTLCommandBuffer?
+            var pending = Qwen4ExpMetalCommands()
             for _ in 0 ..< steps {
                 let commands = try XCTUnwrap(decoder.queue.makeCommandBuffer())
                 let encoder = try XCTUnwrap(
@@ -516,9 +531,9 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
                 decoder.encodeStep(encoder)
                 encoder.endEncoding()
                 commands.commit()
-                last = commands
+                try pending.enqueue(commands)
             }
-            last?.waitUntilCompleted()
+            try pending.wait()
             return Date().timeIntervalSince(start) * 1e6 / Double(steps) / layers
         }
         func mlx() -> Double {
@@ -557,7 +572,7 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
             let cpu = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e3
             encoder.endEncoding()
             commands.commit()
-            commands.waitUntilCompleted()
+            try Qwen4ExpMetalCommands.finish(commands)
             let gpu = (commands.gpuEndTime - commands.gpuStartTime) * 1e6
             best = (min(best.cpu, cpu), min(best.gpu, gpu))
         }
@@ -594,7 +609,7 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
             let expected = inner.decodeLayer(Self.attentionLayer, streams, cache: layerCache)
             eval(expected)
             decoder.setStreams(streams)
-            decoder.step()
+            try decoder.step()
             XCTAssertTrue(
                 Self.bitEqual(decoder.streams(), expected),
                 "streams after \(prefill + step + 1) tokens")

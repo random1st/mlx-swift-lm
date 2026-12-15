@@ -2484,18 +2484,24 @@ extension Qwen4ExpModelInner {
     func metalAttentionState(_ cache: KVCache) -> (
         keys: MLXArray, values: MLXArray, indexerKeys: MLXArray, pooled: MLXArray?
     )? {
-        guard let list = cache as? CacheList, let kv = list[0] as? KVCacheSimple,
-            type(of: kv) == KVCacheSimple.self,
+        guard let list = cache as? CacheList, list.children.count == 2,
+            let kv = list[0] as? KVCacheSimple, type(of: kv) == KVCacheSimple.self,
             let indexer = list[1] as? Qwen4ExpIndexerKeyCache, !indexer.hasPositions
         else { return nil }
         let state = kv.state
-        guard state.count == 2, let indexerKeys = indexer.state.first,
-            indexerKeys.dim(1) == state[0].dim(2)
+        let ratio = configuration.indexerCompressRatio
+        guard ratio > 0, state.count == 2, let indexerKeys = indexer.state.first,
+            state[0].shape == [1, configuration.kvHeads, kv.offset, configuration.headDim],
+            state[1].shape == state[0].shape,
+            indexerKeys.shape == [1, kv.offset, configuration.indexerHeadDim]
         else { return nil }
-        return (
-            state[0], state[1], indexerKeys,
-            indexer.pooledKeys(ratio: configuration.indexerCompressRatio)
-        )
+        let pooled = indexer.pooledKeys(ratio: ratio)
+        if let pooled {
+            guard pooled.ndim == 3, pooled.dim(0) == 1, pooled.dim(1) <= kv.offset / ratio,
+                pooled.dim(2) == configuration.indexerHeadDim
+            else { return nil }
+        }
+        return (state[0], state[1], indexerKeys, pooled)
     }
 
     /// The token embedding, the final mixer and `lmHead` as the Metal decoder reads them, or
@@ -2504,6 +2510,7 @@ extension Qwen4ExpModelInner {
         guard let embedding = embedTokens as? QuantizedEmbedding,
             type(of: embedding) == QuantizedEmbedding.self,
             let lmHead = lmHead as? QuantizedLinear, type(of: lmHead) == QuantizedLinear.self,
+            embedding.weight.dim(0) == lmHead.shape.0,
             lmHead.bias == nil, let mixer = hyperConnectionMixer.metalWeights(dtype: dtype)
         else { return nil }
         return Qwen4ExpMetalHeadWeights(embedding: embedding, mixer: mixer, lmHead: lmHead)
@@ -2536,26 +2543,98 @@ extension Qwen4ExpModelInner {
         return (dimensions, weights, head)
     }
 
+    /// Whether each of `indices` names a layer with a cache, and no cache object - a layer's,
+    /// or the key-value or indexer cache inside an attention layer's - serves two of them.
+    /// Copying the decoder's state back writes each cache once: a shared one would be
+    /// advanced twice or overwritten.
+    private func metalCachesAreDistinct(_ cache: [KVCache], indices: [Int]) -> Bool {
+        var seen = Set<ObjectIdentifier>()
+        for index in indices {
+            guard layers.indices.contains(index), cache.indices.contains(index),
+                seen.insert(ObjectIdentifier(cache[index] as AnyObject)).inserted
+            else { return false }
+            if let list = cache[index] as? CacheList {
+                for child in list.children {
+                    guard seen.insert(ObjectIdentifier(child as AnyObject)).inserted else {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /// The number of tokens held across the attention caches when `cache` can be continued on
+    /// Metal for `layers` at `dimensions`, or nil when any linear, PLE or attention cache is
+    /// empty, shifted (such as after an image), padded, shared with another layer, or in
+    /// another shape or dtype.
+    func metalAcceptsState(
+        cache: [KVCache], dimensions d: Qwen4ExpMetalDimensions,
+        layers weights: [Qwen4ExpMetalLayerWeights], indices: [Int]
+    ) -> Int? {
+        guard cache.count == indices.count, weights.count == indices.count,
+            metalCachesAreDistinct(cache, indices: indices)
+        else { return nil }
+        var held: Int?
+        for (slotIndex, index) in indices.enumerated() {
+            if layers[index].isLinear {
+                guard case .linear(let layerWeights) = weights[slotIndex] else { return nil }
+                let slots = layers[index].ple == nil ? 2 : 4
+                guard let arrays = cache[index] as? MambaCache, arrays.currentLengths == nil,
+                    arrays.leftPadding == nil, arrays.slotCount == slots
+                else { return nil }
+                var state = [MLXArray]()
+                for slot in 0 ..< slots {
+                    guard let array = arrays[slot] else { return nil }
+                    state.append(array)
+                }
+                guard
+                    Qwen4ExpMetalDecoder.acceptsLinearState(
+                        dimensions: d, ple: layerWeights.ple, state)
+                else { return nil }
+            } else {
+                guard let state = metalAttentionState(cache[index]),
+                    state.keys.dtype == d.dtype, state.values.dtype == d.dtype,
+                    state.indexerKeys.dtype == d.dtype,
+                    state.pooled == nil || state.pooled?.dtype == d.dtype
+                else { return nil }
+                let count = state.keys.dim(2)
+                guard count > 0, held == nil || held == count else { return nil }
+                held = count
+            }
+        }
+        return held
+    }
+
     /// Copy the caches of `layers`, the layers the decoder runs in that order, into it:
     /// false, with the decoder untouched, when a cache is one it cannot continue.
     func metalCopyState(
         into decoder: Qwen4ExpMetalDecoder, cache: [KVCache], layers indices: [Int]
     ) -> Bool {
+        guard metalCachesAreDistinct(cache, indices: indices) else { return false }
         var linear = [(Int, [MLXArray])]()
         var attention = [(Int, (MLXArray, MLXArray, MLXArray, MLXArray?))]()
         for index in indices {
             if layers[index].isLinear {
-                guard let arrays = cache[index] as? MambaCache, arrays.currentLengths == nil
-                else { return false }
                 let slots = layers[index].ple == nil ? 2 : 4
+                guard let arrays = cache[index] as? MambaCache, arrays.currentLengths == nil,
+                    arrays.leftPadding == nil, arrays.slotCount == slots
+                else { return false }
                 var state = [MLXArray]()
                 for slot in 0 ..< slots {
                     guard let array = arrays[slot] else { return false }
                     state.append(array)
                 }
+                guard decoder.acceptsLinearState(linear.count, state) else { return false }
                 linear.append((linear.count, state))
             } else {
-                guard let state = metalAttentionState(cache[index]) else { return false }
+                let dtype = decoder.dimensions.dtype
+                guard let state = metalAttentionState(cache[index]),
+                    state.keys.dim(2) <= decoder.capacity,
+                    state.keys.dtype == dtype, state.values.dtype == dtype,
+                    state.indexerKeys.dtype == dtype,
+                    state.pooled == nil || state.pooled?.dtype == dtype
+                else { return false }
                 attention.append((attention.count, state))
             }
         }
