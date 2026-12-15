@@ -537,6 +537,8 @@ final class Qwen4ExpMLXLibrary: @unchecked Sendable {
     let library: MTLLibrary
     /// The last letter of the GPU architecture, which picks mlx's attention tiling.
     let architecture: Character
+    /// The generation of the GPU architecture, which picks mlx's product of a few vectors.
+    let generation: Int
     private var pipelines = [String: MTLComputePipelineState]()
     private let lock = NSLock()
     private static let sharedLock = NSLock()
@@ -561,9 +563,14 @@ final class Qwen4ExpMLXLibrary: @unchecked Sendable {
         }
         library = try device.makeLibrary(URL: url)
         if #available(macOS 14.0, iOS 17.0, tvOS 17.0, visionOS 1.0, *) {
-            architecture = device.architecture.name.last ?? " "
+            let name = device.architecture.name
+            architecture = name.last ?? " "
+            // The two characters before the last, as mlx reads them (backend/metal/device.cpp).
+            let digits = name.dropLast().suffix(2).map { $0.wholeNumberValue ?? 0 }
+            generation = name.count >= 3 ? digits[0] * 10 + digits[1] : 0
         } else {
             architecture = " "
+            generation = 0
         }
     }
 
@@ -910,6 +917,23 @@ struct Qwen4ExpMetalHeadWeights {
     var vocabulary: Int { lmHead.shape.0 }
 }
 
+/// An MTP head that drafts the token after the one a step produces: the norms and
+/// projections that turn that token's embedding and the step's streams into the head's
+/// streams, its one attention layer, its mixer, and the rows of the target's LM head it
+/// drafts over with the token of each.
+struct Qwen4ExpMetalDraftWeights {
+    let embeddingNorm: MLXArray
+    let hiddenNorm: MLXArray
+    let normEps: Float
+    let embeddingProjection: QuantizedLinear
+    let hiddenProjection: QuantizedLinear
+    let layer: Qwen4ExpMetalAttentionLayerWeights
+    let mixer: Qwen4ExpMetalHyperConnectionWeights
+    let rows: QuantizedLinear
+    /// The token of each row, `[rows]` int32, in ascending order.
+    let tokens: MLXArray
+}
+
 enum Qwen4ExpMetalLayerWeights {
     case linear(Qwen4ExpMetalLinearLayerWeights)
     case attention(Qwen4ExpMetalAttentionLayerWeights)
@@ -1022,6 +1046,8 @@ final class Qwen4ExpMetalDecoder {
     // Metal counts each no-copy buffer in the residency set, even over the same pages.
     // Share one per weight across all programs. The slice keeps its MLXArray alive.
     private(set) var weightBuffers = [ObjectIdentifier: Qwen4ExpMetalSlice]()
+    /// The constants the kernels read, wherever a step binds them.
+    private var constantBuffers = [MTLBuffer]()
     /// Keeps the buffers the steps bind resident; see ``keepResident(_:)``.
     private var residency: AnyObject?
     private var residencyRefresh: DispatchSourceTimer?
@@ -1039,11 +1065,55 @@ final class Qwen4ExpMetalDecoder {
     private var logitsB: Qwen4ExpMetalSlice?
     /// The token a pair step being encoded proposes for its second position.
     private var proposal: Int32 = 0
+    /// The proposal of a pair step encoded before the token was known, written before the
+    /// step is committed. `lateProposal` while such a step is encoded; `lateFlight` is the
+    /// last one committed, which reads the buffer until it completes.
+    private var proposalBuffer: Qwen4ExpMetalSlice?
+    private var lateProposal = false
+    private var lateFlight: MTLCommandBuffer?
+    /// The pair steps submitted as ``preparePair(proposal:draftMode:afterDrop:)`` encoded them.
+    private(set) var preparedPairs = 0
     private let arrivalsBuffer: Qwen4ExpMetalSlice
+
+    /// With an MTP head, each step also runs the head's row of its position - the token the
+    /// step produced with the streams that produced it - and leaves the token the head
+    /// drafts after it. The head's caches are one more attention layer's, in the slot after
+    /// the target's, a row a position: they move with ``position``, and dropping a pair's
+    /// second position drops its row.
+    let draftSlot: Int?
+    /// What the steps encoded next do with the MTP head: nothing, which leaves its caches
+    /// behind the target's until they are set again; its rows' cache entries, which keep
+    /// them in step; or its whole rows and the draft after each. After a step with `.off`
+    /// the head's rows have a gap the decoder does not track: the caller sets them again
+    /// (``setAttentionState(_:keys:values:indexerKeys:pooled:)``) before `.rows` or
+    /// `.drafts`, and reads neither them nor ``draftSourceStreams()`` until then.
+    enum DraftMode { case off, rows, drafts }
+    var draftMode = DraftMode.drafts
+    /// The head's row of a step in three parts, for one position and for two: what writes
+    /// the row's cache entries, the rest of the head's layer, and what drafts from it. The
+    /// entries depend on nothing the rest computes, and the blocks the rest pools are
+    /// caught up by the next step that runs it.
+    private struct DraftPrograms {
+        let keys: Qwen4ExpMetalProgram
+        let rest: Qwen4ExpMetalProgram
+        let post: Qwen4ExpMetalProgram
+        var all: [Qwen4ExpMetalProgram] { [keys, rest, post] }
+    }
+    private var draftPrograms: DraftPrograms?
+    private var draftPairPrograms: DraftPrograms?
+    private var draftInputs = [DraftScratch]()
+    /// Whether the last position that stands is a pair step's second.
+    private var lastPositionSecond = false
+    /// The token drafted after each position's, at the position.
+    private var drafted: Qwen4ExpMetalSlice?
+    private var draftLogitsBuffer: Qwen4ExpMetalSlice?
+    private var draftLogitsB: Qwen4ExpMetalSlice?
+    private var draftRows = 0
 
     init(
         dimensions: Qwen4ExpMetalDimensions, layers: [Qwen4ExpMetalLayerWeights],
-        head: Qwen4ExpMetalHeadWeights? = nil, capacity: Int, pair: Bool = false,
+        head: Qwen4ExpMetalHeadWeights? = nil, draft: Qwen4ExpMetalDraftWeights? = nil,
+        capacity: Int, pair: Bool = false,
         weightBuffers: [ObjectIdentifier: Qwen4ExpMetalSlice] = [:]
     ) throws {
         self.pair = pair
@@ -1051,6 +1121,9 @@ final class Qwen4ExpMetalDecoder {
         if let head, head.embedding.weight.dim(0) != head.vocabulary {
             throw Qwen4ExpMetalDecoderError.unsupported(
                 "embedding and head vocabulary sizes differ")
+        }
+        if draft != nil, head == nil {
+            throw Qwen4ExpMetalDecoderError.unsupported("an MTP head without the target's head")
         }
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
         else { throw Qwen4ExpMetalDecoderError.noDevice }
@@ -1081,7 +1154,10 @@ final class Qwen4ExpMetalDecoder {
             hyperMidB = hyperMidBoth.slice(d.width, d.width)
         }
         token = try buffer(.int32, 1)
-        if pair { tokenB = try buffer(.int32, 1) }
+        if pair {
+            tokenB = try buffer(.int32, 1)
+            proposalBuffer = try buffer(.int32, 1)
+        }
         self.head = head
         let logitsBoth = try head.map { try buffer(d.dtype, copies * $0.vocabulary) }
         logitsBuffer = head.flatMap { head in logitsBoth?.slice(0, head.vocabulary) }
@@ -1089,7 +1165,28 @@ final class Qwen4ExpMetalDecoder {
             logitsB = logitsBoth.slice(head.vocabulary, head.vocabulary)
         }
         produced = head == nil ? nil : try buffer(.int32, capacity)
+        draftSlot =
+            draft == nil
+            ? nil
+            : layers.count {
+                if case .attention = $0 { return true }
+                return false
+            }
+        // The caches of an attention layer: keys, values, indexer keys and pooled blocks.
+        func attentionSlot() throws -> [Qwen4ExpMetalSlice] {
+            guard capacity % d.compressRatio == 0 else {
+                throw Qwen4ExpMetalDecoderError.unsupported(
+                    "capacity \(capacity) is not a multiple of \(d.compressRatio)")
+            }
+            return [
+                try buffer(d.dtype, d.kvHeads * capacity * d.headDim),
+                try buffer(d.dtype, d.kvHeads * capacity * d.headDim),
+                try buffer(d.dtype, capacity * d.indexerHeadDim),
+                try buffer(d.dtype, capacity / d.compressRatio * d.indexerHeadDim),
+            ]
+        }
         var pleScratch: PLEScratch?
+        var attentionSlots = [[Qwen4ExpMetalSlice]]()
         for layer in layers {
             switch layer {
             case .linear(let weights):
@@ -1117,18 +1214,17 @@ final class Qwen4ExpMetalDecoder {
                 recurrentStates.append(
                     try (0 ..< copies).map { _ in try buffer(.float32, d.recurrentStateCount) })
             case .attention:
-                guard capacity % d.compressRatio == 0 else {
-                    throw Qwen4ExpMetalDecoderError.unsupported(
-                        "capacity \(capacity) is not a multiple of \(d.compressRatio)")
-                }
-                keys.append(try buffer(d.dtype, d.kvHeads * capacity * d.headDim))
-                values.append(try buffer(d.dtype, d.kvHeads * capacity * d.headDim))
-                indexerKeys.append(try buffer(d.dtype, capacity * d.indexerHeadDim))
-                pooled.append(
-                    try buffer(d.dtype, capacity / d.compressRatio * d.indexerHeadDim))
-                pooledCounts.append(0)
-                pooledBeforeSecond.append(0)
+                attentionSlots.append(try attentionSlot())
             }
+        }
+        if draft != nil { attentionSlots.append(try attentionSlot()) }
+        for slot in attentionSlots {
+            keys.append(slot[0])
+            values.append(slot[1])
+            indexerKeys.append(slot[2])
+            pooled.append(slot[3])
+            pooledCounts.append(0)
+            pooledBeforeSecond.append(0)
         }
         var both = [Qwen4ExpMetalSlice]()
         let scratch = try Scratch(dimensions: d, capacity: capacity) { dtype, count in
@@ -1224,12 +1320,42 @@ final class Qwen4ExpMetalDecoder {
                 tokenRestore = (restore, restore.values.firstIndex { $0.0 == 1 }!)
             }
         }
+        if let draft, let head, let produced, let draftSlot {
+            let rows = draft.rows.shape.0
+            guard rows >= 16, draft.tokens.dtype == .int32, draft.tokens.shape == [rows] else {
+                throw Qwen4ExpMetalDecoderError.unsupported("an MTP head over \(rows) rows")
+            }
+            draftRows = rows
+            let logitsBoth = try buffer(d.dtype, copies * rows)
+            let logits = logitsBoth.slice(0, rows)
+            draftLogitsBuffer = logits
+            let drafted = try buffer(.int32, capacity)
+            self.drafted = drafted
+            let tokens = try buffer(.int32, rows)
+            tokens.store(draft.tokens)
+            let inputs = try (0 ..< copies).map { _ in
+                try DraftScratch(dimensions: d, buffer: buffer)
+            }
+            draftInputs = inputs
+            draftPrograms = try buildDraftPrograms(
+                draft, head: head, produced: produced, slot: draftSlot, scratch: scratch,
+                input: inputs[0], logits: logits, tokens: tokens, drafted: drafted)
+            if let second {
+                let logitsB = logitsBoth.slice(rows, rows)
+                draftLogitsB = logitsB
+                draftPairPrograms = try buildDraftPairPrograms(
+                    draft, head: head, produced: produced, slot: draftSlot, first: scratch,
+                    second: second, inputs: inputs, logits: logits, logitsB: logitsB,
+                    tokens: tokens, drafted: drafted)
+            }
+        }
         keepResident(own)
     }
 
     /// The fixed bindings across all step variants, including constant buffers.
     func visitFixedBuffers(_ visit: (MTLBuffer?) -> Void) {
-        for program in programs + pairPrograms {
+        let draftPrograms = (draftPrograms?.all ?? []) + (draftPairPrograms?.all ?? [])
+        for program in programs + pairPrograms + draftPrograms {
             for step in program.steps {
                 switch step {
                 case .fixed(let dispatch), .side(let dispatch): dispatch.buffers.forEach(visit)
@@ -1264,6 +1390,8 @@ final class Qwen4ExpMetalDecoder {
         }
         own.forEach(add)
         for slice in weightBuffers.values { add(slice.buffer) }
+        // The steps built for a position bind them too, which no walk of the programs sees.
+        constantBuffers.forEach(add)
         visitFixedBuffers(add)
         set.commit()
         set.requestResidency()
@@ -1476,6 +1604,8 @@ final class Qwen4ExpMetalDecoder {
     func encodeStep(_ encoder: MTLComputeCommandEncoder) {
         precondition(position < capacity, "qwen4_exp metal decoder: the caches are full")
         programs[variant].encode(encoder, position: position)
+        encodeDraft(encoder, draftPrograms)
+        lastPositionSecond = false
         parity = 1 - parity
         position += 1
         lastStepWasPair = false
@@ -1508,39 +1638,63 @@ final class Qwen4ExpMetalDecoder {
     }
 
     /// The CPU can encode the next likely pair while the previous pair runs.
-    /// No commands are submitted and no state advances until the actual proposal,
-    /// position and cache variant agree. Only the attention programs mutate their
-    /// pooled-block counters while encoding.
+    /// No commands are submitted and no state advances until the position, the cache
+    /// variant and the head's mode agree, and the proposal when the step was encoded with
+    /// one. Only the attention programs mutate their pooled-block counters while encoding.
     struct PreparedPair {
         fileprivate let owner: Qwen4ExpMetalDecoder
         fileprivate let position: Int
         fileprivate let variant: Int
-        fileprivate let proposal: Int
+        /// Nil when the step reads its proposal from the decoder's buffer.
+        fileprivate let proposal: Int?
+        fileprivate let draftMode: DraftMode
         fileprivate let initial: [Int]
         fileprivate let beforeSecond: [Int]
         fileprivate let after: [Int]
         fileprivate let buffer: MTLCommandBuffer
     }
 
-    func preparePair(proposal: Int) throws -> PreparedPair {
-        precondition(pair && position + 1 < capacity)
+    /// Encode a pair step without submitting it.
+    ///
+    /// - Parameters:
+    ///   - proposal: the second position's token. Without one the step takes the token
+    ///     ``submitPair(proposal:prepared:)`` is given: a step encoded before a draft or
+    ///     the token before it is known.
+    ///   - mode: what the step does with the MTP head; the decoder's mode when nil.
+    ///   - afterDrop: encode the step that follows the pair step encoded last once its
+    ///     second position is dropped, rather than the one that follows it whole.
+    func preparePair(
+        proposal: Int? = nil, draftMode mode: DraftMode? = nil, afterDrop: Bool = false
+    ) throws -> PreparedPair {
+        precondition(pair, "qwen4_exp metal decoder: not a pair decoder")
         precondition(
-            head.map { proposal >= 0 && proposal < $0.vocabulary } ?? (proposal >= 0),
+            !afterDrop || lastStepWasPair, "qwen4_exp metal decoder: the last step was not a pair")
+        precondition(
+            proposal.map { token in head.map { token >= 0 && token < $0.vocabulary } ?? (token >= 0) }
+                ?? true,
             "qwen4_exp metal decoder: proposed token outside the vocabulary")
-        let initial = pooledCounts
-        let previous = pooledBeforeSecond
-        let oldProposal = self.proposal
+        let saved = (
+            position, parity, recurrent, pooledCounts, pooledBeforeSecond, self.proposal,
+            lateProposal, draftMode
+        )
         defer {
-            pooledCounts = initial
-            pooledBeforeSecond = previous
-            self.proposal = oldProposal
+            (
+                position, parity, recurrent, pooledCounts, pooledBeforeSecond, self.proposal,
+                lateProposal, draftMode
+            ) = saved
         }
+        if afterDrop { rewindSecond() }
+        precondition(position + 1 < capacity, "qwen4_exp metal decoder: the caches are full")
+        if let mode { draftMode = mode }
+        let initial = pooledCounts
         let buffer = try commands { encoder in
-            self.proposal = Int32(proposal)
-            pairPrograms[variant].encode(encoder, position: position)
+            if let proposal { self.proposal = Int32(proposal) }
+            lateProposal = proposal == nil
+            encodePairPrograms(encoder)
         }
         return PreparedPair(
-            owner: self, position: position, variant: variant, proposal: proposal, initial: initial,
+            owner: self, position: position, variant: variant, proposal: proposal,
+            draftMode: draftMode, initial: initial,
             beforeSecond: pooledBeforeSecond, after: pooledCounts, buffer: buffer)
     }
 
@@ -1553,14 +1707,34 @@ final class Qwen4ExpMetalDecoder {
             head.map { proposal >= 0 && proposal < $0.vocabulary } ?? (proposal >= 0),
             "qwen4_exp metal decoder: proposed token outside the vocabulary")
         self.proposal = Int32(proposal)
-        pairPrograms[variant].encode(encoder, position: position)
+        lateProposal = false
+        encodePairPrograms(encoder)
         advancePair()
+    }
+
+    /// The pair step at the position, then, with an MTP head, the head's two rows.
+    private func encodePairPrograms(_ encoder: MTLComputeCommandEncoder) {
+        pairPrograms[variant].encode(encoder, position: position)
+        // A pair the head does not follow leaves its blocks as they were.
+        if draftMode == .off, let draftSlot { pooledBeforeSecond[draftSlot] = pooledCounts[draftSlot] }
+        encodeDraft(encoder, draftPairPrograms)
+    }
+
+    /// The head's part of the step just encoded at the position: its rows' cache entries
+    /// and, when it drafts, the rest of its layer and the draft after each row.
+    private func encodeDraft(_ encoder: MTLComputeCommandEncoder, _ programs: DraftPrograms?) {
+        guard draftMode != .off, let programs else { return }
+        for program in draftMode == .drafts ? programs.all : [programs.keys] {
+            encoder.memoryBarrier(scope: .buffers)
+            program.encode(encoder, position: position)
+        }
     }
 
     private func advancePair() {
         position += 2
         recurrent = 1 - recurrent
         lastStepWasPair = true
+        lastPositionSecond = true
     }
 
     /// Keep only the first position of the pair step just encoded: the decoder is as after a
@@ -1568,12 +1742,8 @@ final class Qwen4ExpMetalDecoder {
     func encodeDropSecond(_ encoder: MTLComputeCommandEncoder) {
         precondition(lastStepWasPair, "qwen4_exp metal decoder: the last step was not a pair")
         lastStepWasPair = false
-        position -= 1
-        // The first position left the conv state in the other buffer and the recurrent
-        // state where it was.
-        parity = 1 - parity
-        recurrent = 1 - recurrent
-        pooledCounts = pooledBeforeSecond
+        lastPositionSecond = false
+        rewindSecond()
         // The token the next step decodes is the first position's, whether or not it was
         // the proposal: the pair may have left the second's.
         var restores = pleRestores
@@ -1590,6 +1760,16 @@ final class Qwen4ExpMetalDecoder {
         }
     }
 
+    /// The decoder's place after a pair step whose second position does not stand.
+    private func rewindSecond() {
+        position -= 1
+        // The first position left the conv state in the other buffer and the recurrent
+        // state where it was.
+        parity = 1 - parity
+        recurrent = 1 - recurrent
+        pooledCounts = pooledBeforeSecond
+    }
+
     func dropSecond() throws -> MTLCommandBuffer {
         let commands = try commands(encodeDropSecond)
         commands.commit()
@@ -1598,9 +1778,22 @@ final class Qwen4ExpMetalDecoder {
 
     func submitPair(proposal: Int, prepared: PreparedPair? = nil) throws -> MTLCommandBuffer {
         if let prepared, prepared.owner === self, prepared.position == position,
-            prepared.variant == variant, prepared.proposal == proposal,
-            prepared.initial == pooledCounts, prepared.buffer.status == .notEnqueued
+            prepared.variant == variant, prepared.proposal ?? proposal == proposal,
+            prepared.draftMode == draftMode, prepared.initial == pooledCounts,
+            prepared.buffer.status == .notEnqueued,
+            // A step that reads the proposal from the buffer has it to itself.
+            prepared.proposal != nil
+                || lateFlight.map({ $0.status == .completed || $0.status == .error }) ?? true
         {
+            if prepared.proposal == nil, let proposalBuffer {
+                precondition(
+                    head.map { proposal >= 0 && proposal < $0.vocabulary } ?? (proposal >= 0),
+                    "qwen4_exp metal decoder: proposed token outside the vocabulary")
+                proposalBuffer.buffer.contents().storeBytes(
+                    of: Int32(proposal), toByteOffset: proposalBuffer.offset, as: Int32.self)
+                lateFlight = prepared.buffer
+            }
+            preparedPairs += 1
             pooledCounts = prepared.after
             pooledBeforeSecond = prepared.beforeSecond
             advancePair()
@@ -1626,6 +1819,34 @@ final class Qwen4ExpMetalDecoder {
         Int(tokenB!.load([1])[0].item(Int32.self))
     }
 
+    /// The token the MTP head drafted after the step at `position`, once that step has
+    /// completed: the one after the token the step produced.
+    func draftedToken(at position: Int) -> Int {
+        guard let drafted else {
+            preconditionFailure("qwen4_exp metal decoder: no MTP head, no drafts")
+        }
+        precondition(position >= 0 && position < capacity)
+        return Int(
+            drafted.buffer.contents().load(
+                fromByteOffset: drafted.offset + 4 * position, as: Int32.self))
+    }
+
+    /// The streams `[1, 1, width]` the target left at the last position that stands, which
+    /// the head's row of that position read: the head's own took their place.
+    func draftSourceStreams() -> MLXArray {
+        precondition(!draftInputs.isEmpty, "qwen4_exp metal decoder: no MTP head")
+        return draftInputs[lastPositionSecond ? 1 : 0].source.load([1, 1, dimensions.width])
+    }
+
+    /// The MTP head's logits `[1, 1, rows]` over the rows it drafts from after the last step:
+    /// with `second`, those of a pair step's second position.
+    func draftLogits(second: Bool = false) -> MLXArray {
+        guard let logits = second ? draftLogitsB : draftLogitsBuffer else {
+            preconditionFailure("qwen4_exp metal decoder: no MTP head, no draft logits")
+        }
+        return logits.load([1, 1, draftRows])
+    }
+
     /// Run one token's step with each dispatch in an encoder of its own and return the GPU
     /// time of each, in order: what each kernel costs, plus an encoder's start each.
     func profileStep(pair: Bool = false) throws -> [(name: String, seconds: Double)] {
@@ -1638,7 +1859,13 @@ final class Qwen4ExpMetalDecoder {
             })
         else { throw Qwen4ExpMetalDecoderError.unsupported("no GPU timestamps") }
         self.proposal = 0
-        let dispatches = (pair ? pairPrograms : programs)[variant].dispatches(position: position)
+        let dispatches =
+            (pair ? pairPrograms : programs)[variant].dispatches(position: position)
+            + ((draftMode == .off ? nil : pair ? draftPairPrograms : draftPrograms).map {
+                (draftMode == .drafts ? $0.all : [$0.keys]).flatMap {
+                    $0.dispatches(position: position)
+                }
+            } ?? [])
         let descriptor = MTLCounterSampleBufferDescriptor()
         descriptor.counterSet = timestamps
         descriptor.sampleCount = 2 * dispatches.count
@@ -1668,6 +1895,7 @@ final class Qwen4ExpMetalDecoder {
         if pair { recurrent = 1 - recurrent } else { parity = 1 - parity }
         position += pair ? 2 : 1
         lastStepWasPair = pair
+        lastPositionSecond = pair
         let secondsPerTick =
             gpuEnd > gpuStart ? Double(cpuEnd - cpuStart) / Double(gpuEnd - gpuStart) / 1e9 : 1e-9
         let data = try samples.resolveCounterRange(0 ..< 2 * dispatches.count)!
@@ -1808,6 +2036,36 @@ final class Qwen4ExpMetalDecoder {
         }
     }
 
+    /// The buffers of an MTP head's row before its layer and after its argmax, a set a
+    /// position of a step.
+    private struct DraftScratch {
+        /// The token the position produced.
+        let token: Qwen4ExpMetalSlice
+        /// Its embedding, normed in place, and the embedding's projection.
+        let embedding: Qwen4ExpMetalSlice
+        let projected: Qwen4ExpMetalSlice
+        /// The position's streams normed together, and each stream's projection.
+        let normed: Qwen4ExpMetalSlice
+        let hidden: Qwen4ExpMetalSlice
+        /// The row of the best draft logit.
+        let column: Qwen4ExpMetalSlice
+        /// The position's streams as the target left them: the head's take their place.
+        let source: Qwen4ExpMetalSlice
+
+        init(
+            dimensions d: Qwen4ExpMetalDimensions,
+            buffer: (DType, Int) throws -> Qwen4ExpMetalSlice
+        ) throws {
+            source = try buffer(d.dtype, d.width)
+            token = try buffer(.int32, 1)
+            embedding = try buffer(d.dtype, d.hidden)
+            projected = try buffer(d.dtype, d.hidden)
+            normed = try buffer(d.dtype, d.width)
+            hidden = try buffer(d.dtype, d.width)
+            column = try buffer(.int32, 1)
+        }
+    }
+
     // MARK: Dispatch building
 
     private func wrap(_ array: MLXArray, _ what: String) throws -> Qwen4ExpMetalSlice {
@@ -1871,6 +2129,7 @@ final class Qwen4ExpMetalDecoder {
             throw Qwen4ExpMetalDecoderError.noDevice
         }
         slice.store(MLXArray(values))
+        constantBuffers.append(slice.buffer)
         return slice
     }
 
@@ -2017,14 +2276,23 @@ final class Qwen4ExpMetalDecoder {
         _ x: Qwen4ExpMetalSlice, into out: Qwen4ExpMetalSlice, rows: Int, axis: Int,
         weight: Qwen4ExpMetalSlice, eps: Float, scalar: Bool = false
     ) throws -> Qwen4ExpMetalDispatch {
+        let values: [(Int, Qwen4ExpMetalValue)] = [
+            (3, .float(eps)), (4, .uint32(UInt32(axis))), (5, .uint32(scalar ? 0 : 1)),
+        ]
+        // Past 4096 values (`RMS_LOOPED_LIMIT`) mlx runs the kernel whose threads each loop
+        // over the row, in threadgroups of the most threads the kernel allows.
         guard axis <= 4096 else {
-            throw Qwen4ExpMetalDecoderError.unsupported("RMSNorm over \(axis) values")
+            let name = "rms_looped" + qwen4ExpMLXTypeName(dimensions.dtype)
+            let pipeline = try library.pipeline(name)
+            let threads = pipeline.maxTotalThreadsPerThreadgroup
+            return try dispatch(
+                pipeline, name, buffers: [x, weight, out], values: values,
+                grid: (rows * threads, 1, 1), group: (threads, 1, 1), threadgroups: false)
         }
         let threads = 32 * (((axis + 3) / 4 + 31) / 32)
         return try mlx(
             "rms" + qwen4ExpMLXTypeName(dimensions.dtype), buffers: [x, weight, out],
-            values: [(3, .float(eps)), (4, .uint32(UInt32(axis))), (5, .uint32(scalar ? 0 : 1))],
-            grid: (rows * threads, 1, 1), group: (threads, 1, 1))
+            values: values, grid: (rows * threads, 1, 1), group: (threads, 1, 1))
     }
 
     /// mlx's forward RoPE of the first `rotaryDims` of `rows` rows of `headDim` values in
@@ -2170,15 +2438,20 @@ final class Qwen4ExpMetalDecoder {
     private func buildPairProgram(
         parity: Int, recurrent: Int, first: Scratch, second: Scratch, pleScratch: PLEScratch?
     ) throws -> Qwen4ExpMetalProgram {
-        guard let tokenB, let hyperB else { preconditionFailure("not a pair decoder") }
+        guard let tokenB, let hyperB, let proposalBuffer else {
+            preconditionFailure("not a pair decoder")
+        }
         let program = Qwen4ExpMetalProgram()
-        // The second position's token: its PLE reads it with or without a head.
+        // The second position's token: its PLE reads it with or without a head. A step
+        // encoded before the proposal is known takes it from the buffer.
+        let storeLate = try copy(proposalBuffer, into: tokenB)
         let store = try custom(
             Qwen4ExpMetalKernelSpecs.storeToken, template: [],
             inputs: [.value(.int32(0), .int32, count: 1, rank: 0)], outputs: [tokenB],
             grid: (1, 1, 1), group: (1, 1, 1))
         let index = store.values.firstIndex { $0.0 == 0 }!
         program.append { [unowned self] _ in
+            if self.lateProposal { return [storeLate] }
             var store = store
             store.values[index].1 = .int32(self.proposal)
             return [store]
@@ -2242,7 +2515,12 @@ final class Qwen4ExpMetalDecoder {
                 inputs: [.buffer(tokenB), .value(.int32(0), .int32, count: 1, rank: 0)],
                 outputs: [token], grid: (1, 1, 1), group: (1, 1, 1))
             let commitIndex = commit.values.firstIndex { $0.0 == 1 }!
+            let commitLate = try custom(
+                Qwen4ExpMetalKernelSpecs.commitLateToken, template: [],
+                inputs: [.buffer(tokenB), .buffer(proposalBuffer)], outputs: [token],
+                grid: (1, 1, 1), group: (1, 1, 1))
             program.append { [unowned self] _ in
+                if self.lateProposal { return [commitLate] }
                 var commit = commit
                 commit.values[commitIndex].1 = .int32(self.proposal)
                 return [commit]
@@ -2265,26 +2543,28 @@ final class Qwen4ExpMetalDecoder {
     /// the caches after the first's attention, and its own attention reads both.
     private func encodeAttentionLayerPair(
         _ layer: Qwen4ExpMetalAttentionLayerWeights, into program: Qwen4ExpMetalProgram,
-        first: Scratch, second: Scratch, slot: Int
+        first: Scratch, second: Scratch, slot: Int, rest: Qwen4ExpMetalProgram? = nil
     ) throws {
         guard let hyperB, let hyperMidB else { preconditionFailure("not a pair decoder") }
         let d = dimensions
+        let after = rest ?? program
         try appendHyperConnectionPair(
             program, layer.attentionConnection, streams: hyper, down: first.attentionDown,
             scratch: first)
         try appendQmvPair(
             program, try wrap(layer.inProjection, "attention input projection"),
             rows: d.attentionProjected, x: first.mixed, y: first.attentionProjected)
-        try appendAttentionPair(program, layer, first: first, second: second, slot: slot)
+        try appendAttentionPair(
+            program, layer, first: first, second: second, slot: slot, rest: rest)
         try appendQmvPair(
-            program, try wrap(layer.outProjection, "attention output projection"),
+            after, try wrap(layer.outProjection, "attention output projection"),
             rows: d.hidden, x: first.attentionGated, y: first.attended,
             inject: attentionInject(first))
         try appendHyperConnectionPair(
-            program, layer.mlp.connection, streams: hyperMid, down: first.mlpDown,
+            after, layer.mlp.connection, streams: hyperMid, down: first.mlpDown,
             scratch: first)
         try appendMoEExpertsPair(
-            program, layer.mlp, first: first, second: second, fromFirst: hyperMid,
+            after, layer.mlp, first: first, second: second, fromFirst: hyperMid,
             intoFirst: hyper, fromSecond: hyperMidB, intoSecond: hyperB)
     }
 
@@ -2429,12 +2709,13 @@ final class Qwen4ExpMetalDecoder {
     }
 
     /// The token's row of the 4-bit embedding into every stream, as mlx's gather,
-    /// `affine_dequantize` and `tiled` give it.
+    /// `affine_dequantize` and `tiled` give it; into `copies` rows of `hyper` when given.
     private func embeddingDispatch(
         _ head: Qwen4ExpMetalHeadWeights, token: Qwen4ExpMetalSlice,
-        streams hyper: Qwen4ExpMetalSlice
+        streams hyper: Qwen4ExpMetalSlice, copies: Int? = nil
     ) throws -> Qwen4ExpMetalDispatch {
         let d = dimensions
+        precondition(hyper.count == (copies ?? d.streams) * d.hidden)
         let embedding = head.embedding
         guard embedding.mode == .affine, embedding.bits == 4,
             embedding.weight.dim(1) * 8 == d.hidden, d.hidden % embedding.groupSize == 0,
@@ -2446,7 +2727,7 @@ final class Qwen4ExpMetalDecoder {
         return try custom(
             Qwen4ExpMetalKernelSpecs.embedToken,
             template: [
-                ("T", .dtype(d.dtype)), ("D", .int(d.hidden)), ("G", .int(d.streams)),
+                ("T", .dtype(d.dtype)), ("D", .int(d.hidden)), ("G", .int(copies ?? d.streams)),
                 ("GS", .int(embedding.groupSize)),
             ],
             inputs: [
@@ -2587,6 +2868,219 @@ final class Qwen4ExpMetalDecoder {
             second.values[secondPos].1 = .int32(Int32(position + 1))
             return [[first, second]]
         })
+    }
+
+    // MARK: MTP head
+
+    /// What turns the token a position produced and the streams that produced it into the
+    /// head's streams, in place of the position's: each stream is
+    /// `fc_embedding(norm(embedding)) + fc_hidden(norm(streams))`, the streams normed
+    /// together. The token comes from `produced` at the position `load` is given; the
+    /// dispatches of a stage read nothing another of them writes.
+    private func draftInput(
+        _ draft: Qwen4ExpMetalDraftWeights, head: Qwen4ExpMetalHeadWeights,
+        produced: Qwen4ExpMetalSlice, input: DraftScratch, streams: Qwen4ExpMetalSlice
+    ) throws -> (
+        load: Qwen4ExpMetalDispatch, loadPosition: Int, stages: [[Qwen4ExpMetalDispatch]]
+    ) {
+        let d = dimensions
+        let load = try custom(
+            Qwen4ExpMetalKernelSpecs.restoreToken, template: [],
+            inputs: [.buffer(produced), .value(.int32(0), .int32, count: 1, rank: 0)],
+            outputs: [input.token], grid: (1, 1, 1), group: (1, 1, 1))
+        let embed = try embeddingDispatch(
+            head, token: input.token, streams: input.embedding, copies: 1)
+        let embeddingNorm = try rmsNorm(
+            input.embedding, into: input.embedding, rows: 1, axis: d.hidden,
+            weight: try wrap(draft.embeddingNorm, "MTP embedding norm"), eps: draft.normEps)
+        let hiddenNorm = try rmsNorm(
+            streams, into: input.normed, rows: 1, axis: d.width,
+            weight: try wrap(draft.hiddenNorm, "MTP hidden norm"), eps: draft.normEps)
+        guard draft.embeddingProjection.shape == (d.hidden, d.hidden),
+            draft.hiddenProjection.shape == (d.hidden, d.hidden)
+        else { throw Qwen4ExpMetalDecoderError.unsupported("the MTP head's projections") }
+        let projections = Qwen4ExpMetalProgram()
+        try appendQmv(
+            projections, try wrap(draft.embeddingProjection, "MTP embedding projection"),
+            rows: d.hidden, x: input.embedding, y: input.projected)
+        let hiddenWeights = try wrap(draft.hiddenProjection, "MTP hidden projection")
+        var hidden = [Qwen4ExpMetalDispatch]()
+        if library.generation >= 15, (2 ... 5).contains(d.streams) {
+            // mlx multiplies the streams as a few vectors at once: from this generation of
+            // GPU with the kernel that reads each group of weights once for all of them
+            // (`qmv_wide` in backend/metal/quantized.cpp), which sums in another order
+            // than the product of one vector.
+            let type = qwen4ExpMetalTypeName(d.dtype)
+            let lanes = 8
+            let rowsPerGroup = 32 / lanes * 2
+            hidden.append(
+                try mlxJIT(
+                    "qwen4_exp_affine_qmv_wide_\(type)_gs_\(d.groupSize)_nv_\(d.streams)",
+                    function: "affine_qmv_wide",
+                    arguments: [type, "\(d.groupSize)", "4", "\(d.streams)", "\(lanes)", "false"],
+                    sources: ["utils", "gemm", "quantized_utils", "quantized"],
+                    buffers: hiddenWeights + [input.normed, input.hidden],
+                    values: [
+                        (5, .int32(Int32(d.hidden))), (6, .int32(Int32(d.hidden))),
+                        (7, .int32(Int32(d.streams))),
+                    ],
+                    grid: (1, (d.hidden + rowsPerGroup - 1) / rowsPerGroup, 1), group: (32, 2, 1),
+                    threadgroups: true))
+        } else {
+            // Not checked against mlx, which has no such GPU here to run its product on.
+            let each = Qwen4ExpMetalProgram()
+            for stream in 0 ..< d.streams {
+                try appendQmv(
+                    each, hiddenWeights, rows: d.hidden,
+                    x: input.normed.slice(stream * d.hidden, d.hidden),
+                    y: input.hidden.slice(stream * d.hidden, d.hidden))
+            }
+            hidden = each.fixedDispatches
+        }
+        let sum = try custom(
+            Qwen4ExpMetalKernelSpecs.draftStreams, template: [("D", .int(d.hidden))],
+            inputs: [.buffer(input.projected), .buffer(input.hidden)], outputs: [streams],
+            grid: (d.width, 1, 1), group: (256, 1, 1))
+        return (
+            load, load.values.firstIndex { $0.0 == 1 }!,
+            [
+                [hiddenNorm, try copy(streams, into: input.source)], [embed] + hidden,
+                [embeddingNorm], projections.fixedDispatches, [sum],
+            ]
+        )
+    }
+
+    /// The best of the head's `logits` into `column`, and that row's token into `drafted` at
+    /// the position `record` is given.
+    private func draftArgmax(
+        scratch: Scratch, logits: Qwen4ExpMetalSlice, column: Qwen4ExpMetalSlice,
+        tokens: Qwen4ExpMetalSlice, drafted: Qwen4ExpMetalSlice
+    ) throws -> (
+        partial: Qwen4ExpMetalDispatch, final: Qwen4ExpMetalDispatch,
+        record: Qwen4ExpMetalDispatch, recordPosition: Int
+    ) {
+        let n = logits.count
+        let chunk = 1024
+        let chunks = (n + chunk - 1) / chunk
+        guard chunks <= scratch.argmaxValues.count else {
+            throw Qwen4ExpMetalDecoderError.unsupported("an MTP head over \(n) rows")
+        }
+        let partial = try custom(
+            Qwen4ExpMetalKernelSpecs.argmaxPartial,
+            template: [("T", .dtype(dimensions.dtype)), ("N", .int(n)), ("CHUNK", .int(chunk))],
+            inputs: [.buffer(logits)], outputs: [scratch.argmaxValues, scratch.argmaxIndices],
+            grid: (256 * chunks, 1, 1), group: (256, 1, 1))
+        let final = try custom(
+            Qwen4ExpMetalKernelSpecs.argmaxFinal, template: [("G", .int(chunks))],
+            inputs: [
+                .buffer(scratch.argmaxValues.slice(0, chunks)),
+                .buffer(scratch.argmaxIndices.slice(0, chunks)),
+            ],
+            outputs: [column], grid: (1024, 1, 1), group: (1024, 1, 1))
+        let record = try custom(
+            Qwen4ExpMetalKernelSpecs.recordDraft, template: [],
+            inputs: [
+                .buffer(column), .buffer(tokens), .value(.int32(0), .int32, count: 1, rank: 0),
+            ],
+            outputs: [drafted], grid: (1, 1, 1), group: (1, 1, 1))
+        return (partial, final, record, record.values.firstIndex { $0.0 == 2 }!)
+    }
+
+    /// The head's row after a single step: the token the step produced and its streams
+    /// through the head's layer, then the head's mixer, its rows of the LM head and their
+    /// argmax. The streams of the position are the head's afterwards.
+    private func buildDraftPrograms(
+        _ draft: Qwen4ExpMetalDraftWeights, head: Qwen4ExpMetalHeadWeights,
+        produced: Qwen4ExpMetalSlice, slot: Int, scratch: Scratch, input: DraftScratch,
+        logits: Qwen4ExpMetalSlice, tokens: Qwen4ExpMetalSlice, drafted: Qwen4ExpMetalSlice
+    ) throws -> DraftPrograms {
+        guard draft.mixer.down.shape.0 == dimensions.lowrank else {
+            throw Qwen4ExpMetalDecoderError.unsupported("the MTP head's mixer has inject rows")
+        }
+        let program = Qwen4ExpMetalProgram()
+        let rest = Qwen4ExpMetalProgram()
+        let prolog = try draftInput(
+            draft, head: head, produced: produced, input: input, streams: hyper)
+        program.append(stages: { position in
+            var load = prolog.load
+            load.values[prolog.loadPosition].1 = .int32(Int32(position))
+            var stages = prolog.stages
+            stages[0].append(load)
+            return stages
+        })
+        try encodeAttentionLayer(
+            draft.layer, into: program, scratch: scratch, slot: slot, rest: rest)
+        let post = Qwen4ExpMetalProgram()
+        try appendHyperConnection(
+            post, draft.mixer, streams: hyper, down: scratch.attentionDown, scratch: scratch)
+        try appendQmv(
+            post, try wrap(draft.rows, "MTP draft rows"), rows: logits.count,
+            x: scratch.mixed, y: logits)
+        let argmax = try draftArgmax(
+            scratch: scratch, logits: logits, column: input.column, tokens: tokens,
+            drafted: drafted)
+        post.append(argmax.partial)
+        post.append(argmax.final)
+        post.append { position in
+            var record = argmax.record
+            record.values[argmax.recordPosition].1 = .int32(Int32(position))
+            return [record]
+        }
+        return DraftPrograms(keys: program, rest: rest, post: post)
+    }
+
+    /// The head's rows after a pair step, one a position, as the pair runs a layer for two:
+    /// the second row is the head's only while the pair's second position stands.
+    private func buildDraftPairPrograms(
+        _ draft: Qwen4ExpMetalDraftWeights, head: Qwen4ExpMetalHeadWeights,
+        produced: Qwen4ExpMetalSlice, slot: Int, first: Scratch, second: Scratch,
+        inputs: [DraftScratch], logits: Qwen4ExpMetalSlice, logitsB: Qwen4ExpMetalSlice,
+        tokens: Qwen4ExpMetalSlice, drafted: Qwen4ExpMetalSlice
+    ) throws -> DraftPrograms {
+        guard let hyperB else { preconditionFailure("not a pair decoder") }
+        guard draft.mixer.down.shape.0 == dimensions.lowrank else {
+            throw Qwen4ExpMetalDecoderError.unsupported("the MTP head's mixer has inject rows")
+        }
+        let program = Qwen4ExpMetalProgram()
+        let rest = Qwen4ExpMetalProgram()
+        let prologA = try draftInput(
+            draft, head: head, produced: produced, input: inputs[0], streams: hyper)
+        let prologB = try draftInput(
+            draft, head: head, produced: produced, input: inputs[1], streams: hyperB)
+        program.append(stages: { position in
+            var loadA = prologA.load
+            loadA.values[prologA.loadPosition].1 = .int32(Int32(position))
+            var loadB = prologB.load
+            loadB.values[prologB.loadPosition].1 = .int32(Int32(position + 1))
+            var stages = zip(prologA.stages, prologB.stages).map { $0 + $1 }
+            stages[0] += [loadA, loadB]
+            return stages
+        })
+        try encodeAttentionLayerPair(
+            draft.layer, into: program, first: first, second: second, slot: slot, rest: rest)
+        let post = Qwen4ExpMetalProgram()
+        try appendHyperConnectionPair(
+            post, draft.mixer, streams: hyper, down: first.attentionDown, scratch: first)
+        try appendQmvPair(
+            post, try wrap(draft.rows, "MTP draft rows"), rows: logits.count, x: first.mixed,
+            y: logits)
+        let argmaxA = try draftArgmax(
+            scratch: first, logits: logits, column: inputs[0].column, tokens: tokens,
+            drafted: drafted)
+        let argmaxB = try draftArgmax(
+            scratch: second, logits: logitsB, column: inputs[1].column, tokens: tokens,
+            drafted: drafted)
+        post.append(stages: { position in
+            var recordA = argmaxA.record
+            recordA.values[argmaxA.recordPosition].1 = .int32(Int32(position))
+            var recordB = argmaxB.record
+            recordB.values[argmaxB.recordPosition].1 = .int32(Int32(position + 1))
+            return [
+                [argmaxA.partial, argmaxB.partial], [argmaxA.final, argmaxB.final],
+                [recordA, recordB],
+            ]
+        })
+        return DraftPrograms(keys: program, rest: rest, post: post)
     }
 
     /// A PLE's part that reads only the tokens: the n-gram history and embedding, the key and
@@ -2963,23 +3457,27 @@ final class Qwen4ExpMetalDecoder {
     /// projection, the query and key norms and RoPE, the cache appends, then attention over
     /// every key while they fit the indexer budget, else over the keys of the blocks the QSA
     /// indexer selects; the output gate and projection, then the MoE block.
+    ///
+    /// - Parameter rest: when given, what follows the cache appends goes there, and
+    ///   `program` alone leaves the token's cache entries.
     private func encodeAttentionLayer(
         _ layer: Qwen4ExpMetalAttentionLayerWeights, into program: Qwen4ExpMetalProgram,
-        scratch: Scratch, slot: Int
+        scratch: Scratch, slot: Int, rest: Qwen4ExpMetalProgram? = nil
     ) throws {
         let d = dimensions
+        let after = rest ?? program
         try appendHyperConnection(
             program, layer.attentionConnection, streams: hyper,
             down: scratch.attentionDown, scratch: scratch)
         try appendQmv(
             program, try wrap(layer.inProjection, "attention input projection"),
             rows: d.attentionProjected, x: scratch.mixed, y: scratch.attentionProjected)
-        try appendAttention(program, layer, scratch: scratch, slot: slot, ahead: 0)
+        try appendAttention(program, layer, scratch: scratch, slot: slot, ahead: 0, rest: rest)
         try appendQmv(
-            program, try wrap(layer.outProjection, "attention output projection"),
+            after, try wrap(layer.outProjection, "attention output projection"),
             rows: d.hidden, x: scratch.attentionGated, y: scratch.attended,
             inject: attentionInject(scratch))
-        try appendMoEBlock(program, layer.mlp, scratch: scratch)
+        try appendMoEBlock(after, layer.mlp, scratch: scratch)
     }
 
     private func attentionBuilder(
@@ -3041,7 +3539,7 @@ final class Qwen4ExpMetalDecoder {
     /// `scratch.attentionGated`, for the token `ahead` positions after the step's first.
     private func appendAttention(
         _ program: Qwen4ExpMetalProgram, _ layer: Qwen4ExpMetalAttentionLayerWeights,
-        scratch: Scratch, slot: Int, ahead: Int
+        scratch: Scratch, slot: Int, ahead: Int, rest: Qwen4ExpMetalProgram? = nil
     ) throws {
         let built = try attentionBuilder(layer, scratch: scratch, slot: slot)
         program.append { position in
@@ -3049,7 +3547,7 @@ final class Qwen4ExpMetalDecoder {
             prepare.values[built.preparePosition].1 = .int32(Int32(position + ahead))
             return [prepare]
         }
-        program.append { [unowned self] position in
+        (rest ?? program).append { [unowned self] position in
             if ahead > 0 { self.pooledBeforeSecond[slot] = self.pooledCounts[slot] }
             return built.run(position + ahead, &self.pooledCounts[slot])
         }
@@ -3061,24 +3559,25 @@ final class Qwen4ExpMetalDecoder {
     /// matching attention or QSA stages side by side without barriers between positions.
     private func appendAttentionPair(
         _ program: Qwen4ExpMetalProgram, _ layer: Qwen4ExpMetalAttentionLayerWeights,
-        first: Scratch, second: Scratch, slot: Int
+        first: Scratch, second: Scratch, slot: Int, rest: Qwen4ExpMetalProgram? = nil
     ) throws {
         let firstSteps = try attentionBuilder(layer, scratch: first, slot: slot)
         let secondSteps = try attentionBuilder(layer, scratch: second, slot: slot)
         let budget = dimensions.indexerBudget
-        program.append(stages: { [unowned self] position in
+        func prepares(_ position: Int) -> [Qwen4ExpMetalDispatch] {
             var prepare0 = firstSteps.prepare
             prepare0.values[firstSteps.preparePosition].1 = .int32(Int32(position))
             var prepare1 = secondSteps.prepare
             prepare1.values[secondSteps.preparePosition].1 = .int32(Int32(position + 1))
-
+            return [prepare0, prepare1]
+        }
+        let run: (Int) -> [[Qwen4ExpMetalDispatch]] = { [unowned self] position in
             let d0 = firstSteps.run(position, &self.pooledCounts[slot])
             self.pooledBeforeSecond[slot] = self.pooledCounts[slot]
             let d1 = secondSteps.run(position + 1, &self.pooledCounts[slot])
 
             var stages = [[Qwen4ExpMetalDispatch]]()
-            stages.reserveCapacity(1 + d0.count + d1.count)
-            stages.append([prepare0, prepare1])
+            stages.reserveCapacity(d0.count + d1.count)
             let bothShort = position + 2 <= budget
             let bothQSA = position + 1 > budget
             if bothShort, d0.count == d1.count {
@@ -3104,7 +3603,18 @@ final class Qwen4ExpMetalDecoder {
             for a in d0 { stages.append([a]) }
             for b in d1 { stages.append([b]) }
             return stages
-        })
+        }
+        if let rest {
+            program.append(stages: { [unowned self] position in
+                // Nothing is pooled with the second position's key: dropping it takes no
+                // block back.
+                self.pooledBeforeSecond[slot] = self.pooledCounts[slot]
+                return [prepares(position)]
+            })
+            rest.append(stages: run)
+        } else {
+            program.append(stages: { position in [prepares(position)] + run(position) })
+        }
     }
 
     /// The attention of the token at a position into `scratch.attentionOut`, as
@@ -4284,6 +4794,14 @@ enum Qwen4ExpMetalKernelSpecs {
                 if (token[0] == proposal) token[0] = second[0];
             """)
 
+    /// ``commitToken`` with the proposal in a buffer, for a step encoded before it was known.
+    static let commitLateToken = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_commit_late_token", inputNames: ["second", "proposal"],
+        outputNames: ["token"],
+        source: """
+                if (token[0] == proposal[0]) token[0] = second[0];
+            """)
+
     /// The token a position produced back into the token the next step decodes.
     static let restoreToken = Qwen4ExpKernelSpec(
         name: "qwen4_exp_metal_restore_token", inputNames: ["tokens", "pos"],
@@ -4311,6 +4829,23 @@ enum Qwen4ExpMetalKernelSpecs {
         outputNames: ["tokens"],
         source: """
                 tokens[pos] = token[0];
+            """)
+
+    /// An MTP head's streams: the projected embedding `e` of `D` values added to each
+    /// stream's projection in `h`, as mlx adds the two broadcast.
+    static let draftStreams = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_draft_streams", inputNames: ["e", "h"], outputNames: ["hyper"],
+        source: """
+                uint i = thread_position_in_grid.x;
+                hyper[i] = e[i % D] + h[i];
+            """)
+
+    /// The token of the row an MTP head's argmax chose into the drafts, at the position.
+    static let recordDraft = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_record_draft", inputNames: ["column", "tokens", "pos"],
+        outputNames: ["drafted"],
+        source: """
+                drafted[pos] = tokens[column[0]];
             """)
 
     /// A PLE's n-gram history moves one token on and takes the step's token last.

@@ -15,6 +15,7 @@ const char* reduce_utils();
 const char* reduce();
 const char* conv();
 const char* steel_conv();
+const char* gemm();
 const char* quantized_utils();
 const char* quantized();
 } // namespace mlx::core::metal
@@ -38,6 +39,7 @@ extern "C" const char* mlx_metal_source(const char* name) {
       {"reduce", reduce},
       {"conv", conv},
       {"steel_conv", steel_conv},
+      {"gemm", gemm},
       {"quantized_utils", quantized_utils},
       {"quantized", quantized},
   };

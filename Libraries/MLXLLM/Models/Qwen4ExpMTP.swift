@@ -98,6 +98,10 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
     }
 }
 
+extension Qwen4ExpMTPDraftModel: Qwen4ExpMTPHeadProviding {
+    package var qwen4ExpMTPHead: Qwen4ExpMTPPredictor { mtp }
+}
+
 extension Qwen4ExpMTPDraftModel: ModelConversionMetadataProvider {
     public var modelConversionMetadata: [String: String] { qwen4ExpMTPConversionMetadata }
 }
