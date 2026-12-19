@@ -810,6 +810,36 @@ private struct Qwen4ExpSelection {
     }
 }
 
+/// A LoRA on one projection in PEFT's layout: `a` `[rank, in]`, `b` `[out, rank]` with the
+/// adapter's scale folded in, both in the activation dtype. Its delta is `(x·aᵀ)·bᵀ`, each
+/// product rounded to that dtype as mlx rounds a matmul, which the Metal decoder repeats.
+struct Qwen4ExpLoRA {
+    let a: MLXArray
+    let b: MLXArray
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray { matmul(matmul(x, a.T), b.T) }
+}
+
+/// The LoRAs on a full-attention layer's projections. A plain class rather than a Module:
+/// loading and updating parameters never see it, and the projections stay the checkpoint's
+/// own, so the fused input projection and the Metal decoder keep working with it.
+final class Qwen4ExpAttentionLoRA {
+    var q: Qwen4ExpLoRA?
+    var k: Qwen4ExpLoRA?
+    var v: Qwen4ExpLoRA?
+    var o: Qwen4ExpLoRA?
+    /// What the Metal decoder reads, built once so its wrapped buffers are reused.
+    var metal: (input: Qwen4ExpMetalLoRAWeights?, output: Qwen4ExpMetalLoRAWeights?)?
+
+    var isEmpty: Bool { q == nil && k == nil && v == nil && o == nil }
+}
+
+/// Why a LoRA could not be installed.
+public struct Qwen4ExpLoRAError: LocalizedError {
+    public let message: String
+    public var errorDescription: String? { message }
+}
+
 private final class Qwen4ExpAttention: Module {
     let heads: Int
     let kvHeads: Int
@@ -825,6 +855,7 @@ private final class Qwen4ExpAttention: Module {
     @ModuleInfo(key: "k_norm") var kNorm: Qwen4ExpRMSNorm
     @ModuleInfo(key: "indexer") var indexer: Qwen4ExpQSAIndexer
     let rotary: Qwen4ExpRotaryEmbedding
+    let lora = Qwen4ExpAttentionLoRA()
 
     init(_ args: Qwen4ExpTextConfiguration) {
         heads = args.attentionHeads
@@ -891,13 +922,16 @@ private final class Qwen4ExpAttention: Module {
         }
 
         let projected = inputProjection(x, projections)
-        let qSplit = (projected?[0] ?? qProj(x)).reshaped(B, S, heads, -1)
+        func adapted(_ y: MLXArray, _ lora: Qwen4ExpLoRA?) -> MLXArray {
+            lora.map { y + $0(x) } ?? y
+        }
+        let qSplit = adapted(projected?[0] ?? qProj(x), lora.q).reshaped(B, S, heads, -1)
             .split(parts: 2, axis: -1)
         let gate = qSplit[1].reshaped(B, S, -1)
         var queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
-        var keys = kNorm((projected?[1] ?? kProj(x)).reshaped(B, S, kvHeads, -1))
+        var keys = kNorm(adapted(projected?[1] ?? kProj(x), lora.k).reshaped(B, S, kvHeads, -1))
             .transposed(0, 2, 1, 3)
-        let values = (projected?[2] ?? vProj(x)).reshaped(B, S, kvHeads, -1)
+        let values = adapted(projected?[2] ?? vProj(x), lora.v).reshaped(B, S, kvHeads, -1)
             .transposed(0, 2, 1, 3)
 
         let offset = kvCache?.ropeOffset
@@ -926,7 +960,7 @@ private final class Qwen4ExpAttention: Module {
                     queries: queries, keys: keys, values: values, cache: cache, scale: scale,
                     mask: mask)
             }
-            return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+            return outputProjection(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
         }
         let selection = indexer(
             x, projected: projected?[3], cache: indexerCache, rotary: position)
@@ -959,7 +993,74 @@ private final class Qwen4ExpAttention: Module {
                 queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
                 mask: selection.map { .array($0.mask(keys: keyCount)) } ?? mask)
         }
-        return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+        return outputProjection(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+    }
+
+    private func outputProjection(_ z: MLXArray) -> MLXArray {
+        let y = oProj(z)
+        return lora.o.map { y + $0(z) } ?? y
+    }
+
+    /// Installs a LoRA on `projection` (q_proj, k_proj, v_proj or o_proj) in PEFT's layout.
+    func installLoRA(projection: String, a: MLXArray, b: MLXArray, scale: Float) throws {
+        let linear: Linear
+        switch projection {
+        case "q_proj": linear = qProj
+        case "k_proj": linear = kProj
+        case "v_proj": linear = vProj
+        case "o_proj": linear = oProj
+        default: throw Qwen4ExpLoRAError(message: "no LoRA target \(projection) in attention")
+        }
+        let (outputs, inputs) = linear.shape
+        guard a.ndim == 2, b.ndim == 2, a.dim(1) == inputs, b.dim(0) == outputs,
+            a.dim(0) == b.dim(1)
+        else {
+            throw Qwen4ExpLoRAError(
+                message: "\(projection): LoRA shapes \(a.shape) and \(b.shape) do not fit "
+                    + "\(outputs)x\(inputs)")
+        }
+        let dtype = (linear as? QuantizedLinear)?.scales.dtype ?? linear.weight.dtype
+        let adapter = Qwen4ExpLoRA(a: a.asType(dtype), b: (b * scale).asType(dtype))
+        eval(adapter.a, adapter.b)
+        switch projection {
+        case "q_proj": lora.q = adapter
+        case "k_proj": lora.k = adapter
+        case "v_proj": lora.v = adapter
+        default: lora.o = adapter
+        }
+        lora.metal = nil
+    }
+
+    /// The LoRAs as the Metal decoder adds them, or nil when it cannot: no LoRA gives
+    /// `(nil, nil)`. The input projection's is q, k and v side by side over the fused rows,
+    /// a zero LoRA standing in for one not installed; the indexer's rows get none.
+    func metalLoRA() -> (input: Qwen4ExpMetalLoRAWeights?, output: Qwen4ExpMetalLoRAWeights?)? {
+        if let built = lora.metal { return built }
+        guard !lora.isEmpty else { return (nil, nil) }
+        func pack(_ parts: [(Qwen4ExpLoRA?, Linear)]) -> Qwen4ExpMetalLoRAWeights?? {
+            let present = parts.compactMap(\.0)
+            guard let first = present.first else { return .some(nil) }
+            let rank = first.a.dim(0)
+            let inputs = parts[0].1.shape.1
+            guard present.allSatisfy({ $0.a.dim(0) == rank && $0.a.dtype == first.a.dtype }),
+                parts.allSatisfy({ $0.1.shape.1 == inputs })
+            else { return nil }
+            let dtype = first.a.dtype
+            let a = concatenated(
+                parts.map { $0.0?.a ?? MLXArray.zeros([rank, inputs], dtype: dtype) }, axis: 0)
+            let b = concatenated(
+                parts.map { $0.0?.b ?? MLXArray.zeros([$0.1.shape.0, rank], dtype: dtype) },
+                axis: 0)
+            eval(a, b)
+            var ends = [Int]()
+            for part in parts { ends.append((ends.last ?? 0) + part.1.shape.0) }
+            return .some(Qwen4ExpMetalLoRAWeights(a: a, b: b, rank: rank, ends: ends))
+        }
+        guard let input = pack([(lora.q, qProj), (lora.k, kProj), (lora.v, vProj)]),
+            let output = pack([(lora.o, oProj)])
+        else { return nil }
+        lora.metal = (input, output)
+        return (input, output)
     }
 }
 
@@ -2459,14 +2560,32 @@ extension Qwen4ExpDecoderLayer {
                 $0.groupSize == nil && $0.weight.dtype == dtype && $0.eps == attention.qNorm.eps
             }),
             let mlp = metalMoEBlockWeights(dtype: dtype),
-            let attentionConnection = layer.attnHyperConnection.metalWeights(dtype: dtype)
+            let attentionConnection = layer.attnHyperConnection.metalWeights(dtype: dtype),
+            let lora = attention.metalLoRA(),
+            [lora.input, lora.output].allSatisfy({ $0 == nil || $0!.a.dtype == dtype })
         else { return nil }
-        return Qwen4ExpMetalAttentionLayerWeights(
+        var weights = Qwen4ExpMetalAttentionLayerWeights(
             attentionConnection: attentionConnection, inProjection: inProjection,
             queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
             indexerQueryNorm: attention.indexer.qLayerNorm.weight,
             indexerKeyNorm: attention.indexer.kLayerNorm.weight, normEps: attention.qNorm.eps,
             outProjection: outProjection, mlp: mlp)
+        weights.inLoRA = lora.input
+        weights.outLoRA = lora.output
+        return weights
+    }
+}
+
+extension Qwen4ExpModelInner {
+    /// Installs a PEFT LoRA on `projection` (q_proj, k_proj, v_proj or o_proj) of the
+    /// full-attention layer `index`: `a` `[rank, in]`, `b` `[out, rank]`, scaled by `scale`.
+    package func installAttentionLoRA(
+        layer index: Int, projection: String, a: MLXArray, b: MLXArray, scale: Float
+    ) throws {
+        guard layers.indices.contains(index), let attention = layers[index].selfAttn else {
+            throw Qwen4ExpLoRAError(message: "layer \(index) is not a full-attention layer")
+        }
+        try attention.installLoRA(projection: projection, a: a, b: b, scale: scale)
     }
 }
 

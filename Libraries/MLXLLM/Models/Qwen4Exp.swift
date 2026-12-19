@@ -123,6 +123,18 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         try model.prepareFusedProjections()
     }
 
+    /// Installs a PEFT LoRA on `projection` (q_proj, k_proj, v_proj or o_proj) of the
+    /// full-attention layer `layer`: `a` `[rank, in]`, `b` `[out, rank]`, scaled by `scale`.
+    /// The projections themselves stay as loaded, so the fused input projection and the
+    /// Metal decoder go on serving the adapted model; a decoder built before this call
+    /// does not see it.
+    public func installAttentionLoRA(
+        layer: Int, projection: String, a: MLXArray, b: MLXArray, scale: Float
+    ) throws {
+        try model.installAttentionLoRA(
+            layer: layer, projection: projection, a: a, b: b, scale: scale)
+    }
+
     public var excludedCheckpointNamespaces: [String] {
         ["mtp", "model.mtp", "language_model.mtp"]
     }

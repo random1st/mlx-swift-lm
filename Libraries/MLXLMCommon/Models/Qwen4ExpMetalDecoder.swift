@@ -878,6 +878,21 @@ struct Qwen4ExpMetalAttentionLayerWeights {
     let normEps: Float
     let outProjection: QuantizedLinear
     let mlp: Qwen4ExpMetalMoEBlockWeights
+    /// LoRAs added to the input and output projections; nil without an adapter.
+    var inLoRA: Qwen4ExpMetalLoRAWeights? = nil
+    var outLoRA: Qwen4ExpMetalLoRAWeights? = nil
+}
+
+/// A LoRA the decoder adds to a projection, unquantized: `t = a·x`, `a` `[parts × rank, in]`,
+/// then output row `n` adds `b[n]·t[part]`, `b` `[rows, rank]`, where rows below `ends[0]`
+/// read part 0, rows below `ends[1]` part 1 and so on; rows from `ends.last` on read none.
+/// Both products are rounded to the activation dtype, as mlx rounds `(x·aᵀ)·bᵀ`.
+struct Qwen4ExpMetalLoRAWeights {
+    let a: MLXArray
+    let b: MLXArray
+    let rank: Int
+    /// One to three part ends, in output rows.
+    let ends: [Int]
 }
 
 /// A PLE's weights: the n-gram embedding's 4-bit tables with their hashes, the key and value
@@ -1003,6 +1018,8 @@ final class Qwen4ExpMetalDecoder {
     private let compiler: Qwen4ExpMetalKernelCompiler
     private let library: Qwen4ExpMLXLibrary
     private var programs = [Qwen4ExpMetalProgram]()
+    /// The LoRA ranks `t = a·x` of the projection being adapted, a position's after another's.
+    private var loraRanks: Qwen4ExpMetalSlice?
     private var parity = 0
     /// The tokens before the next one: its position, and the keys the attention layers hold.
     private(set) var position = 0
@@ -1226,6 +1243,11 @@ final class Qwen4ExpMetalDecoder {
             pooledCounts.append(0)
             pooledBeforeSecond.append(0)
         }
+        let loraRows = layers.map { layer -> Int in
+            guard case .attention(let weights) = layer else { return 0 }
+            return max(weights.inLoRA?.a.dim(0) ?? 0, weights.outLoRA?.a.dim(0) ?? 0)
+        }.max() ?? 0
+        if loraRows > 0 { loraRanks = try buffer(d.dtype, copies * loraRows) }
         var both = [Qwen4ExpMetalSlice]()
         let scratch = try Scratch(dimensions: d, capacity: capacity) { dtype, count in
             // The second position's values right after the first's, a small buffer's at 16.
@@ -2245,7 +2267,7 @@ final class Qwen4ExpMetalDecoder {
         inject: (
             streams: Qwen4ExpMetalSlice, logits: Qwen4ExpMetalSlice,
             updated: Qwen4ExpMetalSlice
-        )? = nil
+        )? = nil, lora: Qwen4ExpMetalLoRAWeights? = nil
     ) throws {
         let k = x.count
         guard k % 512 == 0 else {
@@ -2260,14 +2282,61 @@ final class Qwen4ExpMetalDecoder {
             ("GS", .int(dimensions.groupSize)), ("R", .int(r)), ("S", .int(sgs)),
         ]
         if inject != nil { template.append(("G", .int(dimensions.streams))) }
+        let loraInputs = try loraArguments(lora, template: &template)
+        let spec =
+            lora == nil
+            ? (inject == nil ? Qwen4ExpMetalKernelSpecs.qmv : Qwen4ExpMetalKernelSpecs.qmvInject)
+            : (inject == nil
+                ? Qwen4ExpMetalKernelSpecs.qmvLoRA : Qwen4ExpMetalKernelSpecs.qmvInjectLoRA)
         program.append(
             try custom(
-                inject == nil ? Qwen4ExpMetalKernelSpecs.qmv : Qwen4ExpMetalKernelSpecs.qmvInject,
+                spec,
                 template: template,
-                inputs: (weights + [x] + (inject.map { [$0.streams, $0.logits] } ?? []))
-                    .map { .buffer($0) },
+                inputs: (weights + [x] + (inject.map { [$0.streams, $0.logits] } ?? [])
+                    + loraInputs).map { .buffer($0) },
                 outputs: [y] + (inject.map { [$0.updated] } ?? []),
                 grid: (32 * sgs * groups, 1, 1), group: (32 * sgs, 1, 1)))
+    }
+
+    /// `t = a·x` of `lora` for `positions` positions, the second's input a buffer's count
+    /// after the first's, into ``loraRanks``; nothing without a LoRA.
+    private func appendLoRARanks(
+        _ program: Qwen4ExpMetalProgram, _ lora: Qwen4ExpMetalLoRAWeights?,
+        x: Qwen4ExpMetalSlice, positions: Int
+    ) throws {
+        guard let lora else { return }
+        guard let loraRanks else { preconditionFailure("no LoRA buffer for an adapted layer") }
+        let rows = lora.a.dim(0)
+        guard lora.a.dim(1) == x.count else {
+            throw Qwen4ExpMetalDecoderError.unsupported("a LoRA over \(lora.a.dim(1)) inputs")
+        }
+        let sgs = 4
+        let groups = (positions * rows + sgs - 1) / sgs
+        program.append(
+            try custom(
+                Qwen4ExpMetalKernelSpecs.loraRanks,
+                template: [
+                    ("T", .dtype(dimensions.dtype)), ("K", .int(x.count)), ("RT", .int(rows)),
+                    ("P", .int(positions)), ("S", .int(sgs)),
+                ],
+                inputs: [.buffer(try wrap(lora.a, "LoRA A")), .buffer(x)], outputs: [loraRanks],
+                grid: (32 * sgs * groups, 1, 1), group: (32 * sgs, 1, 1)))
+    }
+
+    /// The inputs and template arguments the qmv kernels' LoRA epilogue reads.
+    private func loraArguments(
+        _ lora: Qwen4ExpMetalLoRAWeights?, template: inout [(String, Qwen4ExpTemplateArgument)]
+    ) throws -> [Qwen4ExpMetalSlice] {
+        guard let lora else { return [] }
+        guard let loraRanks, (1 ... 3).contains(lora.ends.count) else {
+            throw Qwen4ExpMetalDecoderError.unsupported("a LoRA in \(lora.ends.count) parts")
+        }
+        let ends = lora.ends + Array(repeating: lora.ends.last!, count: 3 - lora.ends.count)
+        template += [
+            ("LR", .int(lora.rank)), ("RT", .int(lora.a.dim(0))), ("LE0", .int(ends[0])),
+            ("LE1", .int(ends[1])), ("LE2", .int(ends[2])),
+        ]
+        return [try wrap(lora.b, "LoRA B"), loraRanks]
     }
 
     /// mlx's RMSNorm (`fast::rms_norm`) of `rows` rows of `axis` values from `x` into `out`,
@@ -2551,15 +2620,18 @@ final class Qwen4ExpMetalDecoder {
         try appendHyperConnectionPair(
             program, layer.attentionConnection, streams: hyper, down: first.attentionDown,
             scratch: first)
+        try appendLoRARanks(program, layer.inLoRA, x: first.mixed, positions: 2)
         try appendQmvPair(
             program, try wrap(layer.inProjection, "attention input projection"),
-            rows: d.attentionProjected, x: first.mixed, y: first.attentionProjected)
+            rows: d.attentionProjected, x: first.mixed, y: first.attentionProjected,
+            lora: layer.inLoRA)
         try appendAttentionPair(
             program, layer, first: first, second: second, slot: slot, rest: rest)
+        try appendLoRARanks(after, layer.outLoRA, x: first.attentionGated, positions: 2)
         try appendQmvPair(
             after, try wrap(layer.outProjection, "attention output projection"),
             rows: d.hidden, x: first.attentionGated, y: first.attended,
-            inject: attentionInject(first))
+            inject: attentionInject(first), lora: layer.outLoRA)
         try appendHyperConnectionPair(
             after, layer.mlp.connection, streams: hyperMid, down: first.mlpDown,
             scratch: first)
@@ -2682,7 +2754,7 @@ final class Qwen4ExpMetalDecoder {
         inject: (
             streams: Qwen4ExpMetalSlice, logits: Qwen4ExpMetalSlice,
             updated: Qwen4ExpMetalSlice
-        )? = nil
+        )? = nil, lora: Qwen4ExpMetalLoRAWeights? = nil
     ) throws {
         let k = x.count
         // The second position's values start a buffer's count on, 16 at the least.
@@ -2697,13 +2769,19 @@ final class Qwen4ExpMetalDecoder {
             template.append(("G", .int(dimensions.streams)))
             template.append(("LS", .int(dimensions.downRows)))
         }
+        let loraInputs = try loraArguments(lora, template: &template)
+        let spec =
+            lora == nil
+            ? (inject == nil
+                ? Qwen4ExpMetalKernelSpecs.qmvPair : Qwen4ExpMetalKernelSpecs.qmvInjectPair)
+            : (inject == nil
+                ? Qwen4ExpMetalKernelSpecs.qmvPairLoRA : Qwen4ExpMetalKernelSpecs.qmvInjectPairLoRA)
         program.append(
             try custom(
-                inject == nil
-                    ? Qwen4ExpMetalKernelSpecs.qmvPair : Qwen4ExpMetalKernelSpecs.qmvInjectPair,
+                spec,
                 template: template,
-                inputs: (weights + [x] + (inject.map { [$0.streams, $0.logits] } ?? []))
-                    .map { .buffer($0) },
+                inputs: (weights + [x] + (inject.map { [$0.streams, $0.logits] } ?? [])
+                    + loraInputs).map { .buffer($0) },
                 outputs: [y] + (inject.map { [$0.updated] } ?? []),
                 grid: (32 * sgs * groups, 1, 1), group: (32 * sgs, 1, 1)))
     }
@@ -3469,14 +3547,17 @@ final class Qwen4ExpMetalDecoder {
         try appendHyperConnection(
             program, layer.attentionConnection, streams: hyper,
             down: scratch.attentionDown, scratch: scratch)
+        try appendLoRARanks(program, layer.inLoRA, x: scratch.mixed, positions: 1)
         try appendQmv(
             program, try wrap(layer.inProjection, "attention input projection"),
-            rows: d.attentionProjected, x: scratch.mixed, y: scratch.attentionProjected)
+            rows: d.attentionProjected, x: scratch.mixed, y: scratch.attentionProjected,
+            lora: layer.inLoRA)
         try appendAttention(program, layer, scratch: scratch, slot: slot, ahead: 0, rest: rest)
+        try appendLoRARanks(after, layer.outLoRA, x: scratch.attentionGated, positions: 1)
         try appendQmv(
             after, try wrap(layer.outProjection, "attention output projection"),
             rows: d.hidden, x: scratch.attentionGated, y: scratch.attended,
-            inject: attentionInject(scratch))
+            inject: attentionInject(scratch), lora: layer.outLoRA)
         try appendMoEBlock(after, layer.mlp, scratch: scratch)
     }
 
@@ -4529,11 +4610,50 @@ enum Qwen4ExpMetalKernelSpecs {
     /// `qwen4_exp_qmv` with `R` rows a simdgroup and `S` simdgroups a threadgroup: each row
     /// the same per-lane sum over the 512-value blocks in order, then the simd_sum. Rows past
     /// `N` reuse the last row's weights and are not stored.
-    static let qmv = qmvSpec(injecting: false)
+    static let qmv = qmvSpec(injecting: false, lora: false)
     /// ``qmv`` whose rows also go into the `G` streams `h` of `N` values as the split
     /// hyper-connection inject kernel rounds them, into `hyper`:
     /// h + y * (2 * sigmoid(inject / G)), per stream.
-    static let qmvInject = qmvSpec(injecting: true)
+    static let qmvInject = qmvSpec(injecting: true, lora: false)
+    static let qmvLoRA = qmvSpec(injecting: false, lora: true)
+    static let qmvInjectLoRA = qmvSpec(injecting: true, lora: true)
+
+    /// `t = a·x` of a LoRA for `P` positions, a simdgroup a rank row, rounded to `T` as mlx
+    /// rounds the matmul.
+    static let loraRanks = Qwen4ExpKernelSpec(
+        name: "qwen4_exp_metal_lora_ranks", inputNames: ["a", "x"], outputNames: ["t"],
+        source: """
+                uint lane = thread_index_in_simdgroup;
+                int row = threadgroup_position_in_grid.x * S + simdgroup_index_in_threadgroup;
+                if (row >= P * RT) return;
+                int p = row / RT;
+                int j = row % RT;
+                const device T* ar = a + j * K;
+                const device T* xr = x + p * K;
+                float acc = 0;
+                for (int k = lane; k < K; k += 32) acc += float(ar[k]) * float(xr[k]);
+                acc = simd_sum(acc);
+                if (lane == 0) t[row] = static_cast<T>(acc);
+            """)
+
+    /// Before a qmv row is stored: `y = T(T(y) + T(b[row]·t[part]))`, the LoRA's delta added
+    /// as mlx adds it to the projection's output. `value` names the row's float sum and `p`
+    /// the position.
+    private static func loraEpilogue(_ value: String, position p: Int) -> String {
+        """
+                if (row <= last_row && out_row + row < LE2) {
+                    int orow = out_row + row;
+                    int part = orow < LE0 ? 0 : (orow < LE1 ? 1 : 2);
+                    const device T* br = lb + orow * LR;
+                    const device T* tp = lt + \(p) * RT + part * LR;
+                    float acc = 0;
+                    for (int j = lane; j < LR; j += 32) acc += float(br[j]) * float(tp[j]);
+                    acc = simd_sum(acc);
+                    \(value) = float(static_cast<T>(
+                        float(static_cast<T>(\(value))) + float(static_cast<T>(acc))));
+                }
+        """
+    }
 
     /// ``hyperConnectionUp`` with a row of threadgroups a position, a position's
     /// values `DS`, `G * D` and `D` after the one before in `down`, `normed` and `mixed`.
@@ -4553,10 +4673,12 @@ enum Qwen4ExpMetalKernelSpecs {
     /// ``qmv`` and ``qmvInject`` for two positions, the second's `x`, `y`, streams
     /// and inject logits `K`, `N`, `G * N` and `LS` values after the first's: every block of
     /// a row's weights goes into both positions' sums, each as its own kernel adds it.
-    static let qmvPair = qmvPairSpec(injecting: false)
-    static let qmvInjectPair = qmvPairSpec(injecting: true)
+    static let qmvPair = qmvPairSpec(injecting: false, lora: false)
+    static let qmvInjectPair = qmvPairSpec(injecting: true, lora: false)
+    static let qmvPairLoRA = qmvPairSpec(injecting: false, lora: true)
+    static let qmvInjectPairLoRA = qmvPairSpec(injecting: true, lora: true)
 
-    private static func qmvPairSpec(injecting: Bool) -> Qwen4ExpKernelSpec {
+    private static func qmvPairSpec(injecting: Bool, lora: Bool) -> Qwen4ExpKernelSpec {
         func store(_ p: Int) -> String {
             injecting
                 ? """
@@ -4577,8 +4699,10 @@ enum Qwen4ExpMetalKernelSpecs {
                 """
         }
         return Qwen4ExpKernelSpec(
-            name: injecting ? "qwen4_exp_metal_qmv_inject_pair" : "qwen4_exp_metal_qmv_pair",
-            inputNames: ["w", "scales", "biases", "x"] + (injecting ? ["h", "inject"] : []),
+            name: (injecting ? "qwen4_exp_metal_qmv_inject_pair" : "qwen4_exp_metal_qmv_pair")
+                + (lora ? "_lora" : ""),
+            inputNames: ["w", "scales", "biases", "x"] + (injecting ? ["h", "inject"] : [])
+                + (lora ? ["lb", "lt"] : []),
             outputNames: ["y"] + (injecting ? ["hyper"] : []),
             source: """
                     constexpr int V = 16;
@@ -4619,17 +4743,19 @@ enum Qwen4ExpMetalKernelSpecs {
                     for (int row = 0; row < R; row++) {
                         {
                             float sum = simd_sum(r0[row]);
+                    \(lora ? loraEpilogue("sum", position: 0) : "")
                     \(store(0))
                         }
                         {
                             float sum = simd_sum(r1[row]);
+                    \(lora ? loraEpilogue("sum", position: 1) : "")
                     \(store(1))
                         }
                     }
                 """, header: Qwen4ExpKernelSpecs.qmv.header)
     }
 
-    private static func qmvSpec(injecting: Bool) -> Qwen4ExpKernelSpec {
+    private static func qmvSpec(injecting: Bool, lora: Bool) -> Qwen4ExpKernelSpec {
         let store =
             injecting
             ? """
@@ -4647,8 +4773,10 @@ enum Qwen4ExpMetalKernelSpecs {
                     if (lane == 0 && row <= last_row) y[out_row + row] = static_cast<T>(result[row]);
             """
         return Qwen4ExpKernelSpec(
-            name: injecting ? "qwen4_exp_metal_qmv_inject" : "qwen4_exp_metal_qmv",
-            inputNames: ["w", "scales", "biases", "x"] + (injecting ? ["h", "inject"] : []),
+            name: (injecting ? "qwen4_exp_metal_qmv_inject" : "qwen4_exp_metal_qmv")
+                + (lora ? "_lora" : ""),
+            inputNames: ["w", "scales", "biases", "x"] + (injecting ? ["h", "inject"] : [])
+                + (lora ? ["lb", "lt"] : []),
             outputNames: ["y"] + (injecting ? ["hyper"] : []),
             source: """
                     constexpr int V = 16;
@@ -4683,6 +4811,7 @@ enum Qwen4ExpMetalKernelSpecs {
                     }
                     for (int row = 0; row < R; row++) {
                         result[row] = simd_sum(result[row]);
+                \(lora ? loraEpilogue("result[row]", position: 0) : "")
                 \(store)
                     }
                 """, header: Qwen4ExpKernelSpecs.qmv.header)
