@@ -381,6 +381,66 @@ final class Qwen4ExpMetalKernelCompiler: @unchecked Sendable {
     }
 }
 
+/// Buffers the system is asked to keep resident for as long as this lives.
+///
+/// The request is repeated twice a second: macOS drops residency after the GPU has been idle
+/// for a few seconds despite a standing request (mlx says the same of its own sets), and a set
+/// that lost it costs more on the next step than no set at all - 780 ms against 430 after
+/// four idle seconds.
+final class Qwen4ExpMetalResidency {
+    private let members: Set<ObjectIdentifier>
+    // An `MTLResidencySet`, which macOS 14 does not have.
+    private let set: AnyObject?
+    private var refresh: DispatchSourceTimer?
+
+    init(device: MTLDevice, label: String, _ buffers: [MTLBuffer]) {
+        var seen = Set<ObjectIdentifier>()
+        let unique = buffers.filter { seen.insert(ObjectIdentifier($0)).inserted }
+        members = seen
+        guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *) else {
+            set = nil
+            return
+        }
+        let descriptor = MTLResidencySetDescriptor()
+        descriptor.label = label
+        let made = try? device.makeResidencySet(descriptor: descriptor)
+        set = made
+        guard let made else { return }
+        for buffer in unique { made.addAllocation(buffer) }
+        made.commit()
+        made.requestResidency()
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+        timer.setEventHandler { made.requestResidency() }
+        timer.resume()
+        refresh = timer
+    }
+
+    func contains(_ buffer: MTLBuffer) -> Bool { members.contains(ObjectIdentifier(buffer)) }
+
+    func attach(to queue: MTLCommandQueue) {
+        guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *),
+            let set = set as? MTLResidencySet
+        else { return }
+        queue.addResidencySet(set)
+    }
+
+    func detach(from queue: MTLCommandQueue) {
+        guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *),
+            let set = set as? MTLResidencySet
+        else { return }
+        queue.removeResidencySet(set)
+    }
+
+    deinit {
+        refresh?.cancel()
+        guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *),
+            let set = set as? MTLResidencySet
+        else { return }
+        set.endResidency()
+    }
+}
+
 /// mlx's elementwise operations (kernels/unary_ops.h, binary_ops.h), for kernels that fuse
 /// ops mlx runs one by one: the same ops in the same order on the same types give the same
 /// bits.
@@ -1066,8 +1126,9 @@ final class Qwen4ExpMetalDecoder {
     /// The constants the kernels read, wherever a step binds them.
     private var constantBuffers = [MTLBuffer]()
     /// Keeps the buffers the steps bind resident; see ``keepResident(_:)``.
-    private var residency: AnyObject?
-    private var residencyRefresh: DispatchSourceTimer?
+    private var residency: Qwen4ExpMetalResidency?
+    /// The set that keeps the weights, for the next decoder of the same weights to take over.
+    private(set) var weightResidency: Qwen4ExpMetalResidency?
 
     /// - Parameter head: when given, a step runs the whole model, from the token to the next
     ///   one; without it, the layers from the streams to the streams.
@@ -1131,10 +1192,12 @@ final class Qwen4ExpMetalDecoder {
         dimensions: Qwen4ExpMetalDimensions, layers: [Qwen4ExpMetalLayerWeights],
         head: Qwen4ExpMetalHeadWeights? = nil, draft: Qwen4ExpMetalDraftWeights? = nil,
         capacity: Int, pair: Bool = false,
-        weightBuffers: [ObjectIdentifier: Qwen4ExpMetalSlice] = [:]
+        weightBuffers: [ObjectIdentifier: Qwen4ExpMetalSlice] = [:],
+        weightResidency: Qwen4ExpMetalResidency? = nil
     ) throws {
         self.pair = pair
         self.weightBuffers = weightBuffers
+        self.weightResidency = weightResidency
         if let head, head.embedding.weight.dim(0) != head.vocabulary {
             throw Qwen4ExpMetalDecoderError.unsupported(
                 "embedding and head vocabulary sizes differ")
@@ -1396,46 +1459,27 @@ final class Qwen4ExpMetalDecoder {
     /// answer. mlx's wired limit does not cover it: these are other buffer objects over
     /// the same pages, and this is another queue.
     ///
-    /// The request is repeated twice a second: macOS drops residency after the GPU has been
-    /// idle for a few seconds despite a standing request (mlx says the same of its own
-    /// sets), and a set that lost it costs more on the next step than no set at all -
-    /// 780 ms against 430 after four idle seconds.
+    /// The weights have a set of their own that outlives the decoder: a new set over the
+    /// same 18 GB took 300-470 ms of every build for a longer context.
     private func keepResident(_ own: [MTLBuffer]) {
-        guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *) else { return }
-        let descriptor = MTLResidencySetDescriptor()
-        descriptor.label = "qwen4_exp decoder"
-        guard let set = try? device.makeResidencySet(descriptor: descriptor) else { return }
-        var seen = Set<ObjectIdentifier>()
-        func add(_ buffer: MTLBuffer?) {
-            guard let buffer, seen.insert(ObjectIdentifier(buffer)).inserted else { return }
-            set.addAllocation(buffer)
+        if weightResidency == nil {
+            weightResidency = Qwen4ExpMetalResidency(
+                device: device, label: "qwen4_exp weights", weightBuffers.values.map(\.buffer))
         }
-        own.forEach(add)
-        for slice in weightBuffers.values { add(slice.buffer) }
+        var buffers = own + constantBuffers
         // The steps built for a position bind them too, which no walk of the programs sees.
-        constantBuffers.forEach(add)
-        visitFixedBuffers(add)
-        set.commit()
-        set.requestResidency()
-        queue.addResidencySet(set)
-        residency = set
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
-        timer.setEventHandler { [weak self] in
-            (self?.residency as? MTLResidencySet)?.requestResidency()
-        }
-        timer.resume()
-        residencyRefresh = timer
+        buffers += weightBuffers.values.map(\.buffer)
+        visitFixedBuffers { if let buffer = $0 { buffers.append(buffer) } }
+        residency = Qwen4ExpMetalResidency(
+            device: device, label: "qwen4_exp decoder",
+            buffers.filter { weightResidency?.contains($0) != true })
+        weightResidency?.attach(to: queue)
+        residency?.attach(to: queue)
     }
 
     deinit {
-        residencyRefresh?.cancel()
-        if #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *),
-            let set = residency as? MTLResidencySet
-        {
-            queue.removeResidencySet(set)
-            set.endResidency()
-        }
+        weightResidency?.detach(from: queue)
+        residency?.detach(from: queue)
     }
 
     /// The dispatches of the next token's step.
@@ -3596,13 +3640,13 @@ final class Qwen4ExpMetalDecoder {
             template: [
                 ("T", t), ("H", .int(d.heads)), ("KVH", .int(d.kvHeads)), ("D", .int(d.headDim)),
                 ("HALF", .int(d.rotaryDims / 2)), ("IDK", .int(d.indexerHeadDim)),
-                ("CAP", .int(capacity)),
             ],
             inputs: [
                 .buffer(queryGate), .buffer(keySource), .buffer(valueSource),
                 .buffer(indexerKeySource), .buffer(queryNorm), .buffer(keyNorm),
                 .buffer(try constants([layer.normEps, log2f(d.ropeBase)])),
                 .value(.int32(0), .int32, count: 1, rank: 0),
+                .value(.int32(Int32(capacity)), .int32, count: 1, rank: 0),
             ],
             outputs: [scratch.queries, keys, values, indexerKeys],
             grid: ((d.heads + d.kvHeads) * d.headDim / 4, 1, 1), group: (d.headDim / 4, 1, 1))
@@ -3730,11 +3774,12 @@ final class Qwen4ExpMetalDecoder {
         let vector = try custom(
             Qwen4ExpMetalKernelSpecs.attention,
             template: [
-                ("T", t), ("D", .int(d.headDim)), ("GQA", .int(gqa)), ("CAP", .int(capacity)),
+                ("T", t), ("D", .int(d.headDim)), ("GQA", .int(gqa)),
             ],
             inputs: [
                 .buffer(scratch.queries), .buffer(keys), .buffer(values), .buffer(queryGate),
                 .buffer(try constants([scale])), .value(.int32(0), .int32, count: 1, rank: 0),
+                .value(.int32(Int32(capacity)), .int32, count: 1, rank: 0),
             ],
             outputs: [scratch.attentionGated], grid: (1024 * d.heads, 1, 1), group: (1024, 1, 1))
         let vectorCount = vector.values.firstIndex { $0.0 == 5 }!
@@ -5033,10 +5078,11 @@ enum Qwen4ExpMetalKernelSpecs {
     /// gate, then key head `h - H`. mlx's `rms_single_row` with the head's norm weight, then
     /// its forward `rope_single` of the first `2 * HALF` values at `pos` (scale 1, base
     /// `params[1]`), then the queries into `q` and the key with its values into the caches
-    /// `[KVH, CAP, D]` at `pos`, and the indexer key into theirs `[CAP, IDK]`.
+    /// `[KVH, cap, D]` at `pos`, and the indexer key into theirs `[cap, IDK]`. `cap` is an
+    /// argument and not a template's: a decoder with more room would compile its own.
     static let attentionPrepare = Qwen4ExpKernelSpec(
         name: "qwen4_exp_metal_attention_prepare",
-        inputNames: ["qg", "k", "v", "ik", "qw", "kw", "params", "pos"],
+        inputNames: ["qg", "k", "v", "ik", "qw", "kw", "params", "pos", "cap"],
         outputNames: ["q", "kc", "vc", "ic"],
         source: """
                 constexpr int N_READS = 4;
@@ -5106,7 +5152,7 @@ enum Qwen4ExpMetalKernelSpecs {
                     return;
                 }
                 int kh = h - H;
-                long dst = (long(kh) * CAP + pos) * D + lid * N_READS;
+                long dst = (long(kh) * cap + pos) * D + lid * N_READS;
                 for (int i = 0; i < N_READS; i++) {
                     kc[dst + i] = normed[lid * N_READS + i];
                     vc[dst + i] = v[kh * D + lid * N_READS + i];
@@ -5137,13 +5183,13 @@ enum Qwen4ExpMetalKernelSpecs {
             """)
 
     /// mlx's one-pass `sdpa_vector` for one query of `D` values a head and the keys of a
-    /// cache of `CAP` rows a head, `n` of them in use, then the output gate
+    /// cache of `cap` rows a head, `n` of them in use, then the output gate
     /// (``outputGate``) into `out`: the same scores, online softmax and combine, with mlx's
     /// fast-math arithmetic written out, each simdgroup's next key and value loaded while it
     /// scores the current ones, and the combine in two rounds of four values a thread.
     static let attention = Qwen4ExpKernelSpec(
         name: "qwen4_exp_metal_attention",
-        inputNames: ["queries", "keys", "values", "gate", "scale", "n"], outputNames: ["out"],
+        inputNames: ["queries", "keys", "values", "gate", "scale", "n", "cap"], outputNames: ["out"],
         source: """
                 constexpr int BN = 32;
                 constexpr int BD = 32;
@@ -5158,8 +5204,8 @@ enum Qwen4ExpMetalKernelSpecs {
                 int kv = head / GQA;
                 int count = n;
                 const device T* qp = queries + head * D + lane * QK;
-                const device T* kp = keys + (long(kv) * CAP + sg) * D + lane * QK;
-                const device T* vp = values + (long(kv) * CAP + sg) * D + lane * QK;
+                const device T* kp = keys + (long(kv) * cap + sg) * D + lane * QK;
+                const device T* vp = values + (long(kv) * cap + sg) * D + lane * QK;
                 T g = lane < QK ? gate[head * 2 * D + D + sg * QK + lane] : T(0);
 
                 float q[QK], o[QK];

@@ -735,6 +735,27 @@ private final class Qwen4ExpQSAIndexer: Module {
         return Qwen4ExpBlockSelection(top: stopGradient(top), first: offset)
     }
 
+    /// Per block: the sum over the heads of relu(q.k), float32 `[B, S, blocks]`.
+    private func blockScores(queries: MLXArray, pooled: MLXArray) -> MLXArray {
+        let keys = expandedDimensions(pooled.asType(.float32), axis: 1).swappedAxes(-1, -2)
+        return maximum(matmul(queries.asType(.float32), keys), 0).sum(axis: 1)
+    }
+
+    /// The key rows each query of a one-row prefill reads, for ``Qwen4ExpSparseAttention``, or
+    /// `nil` when the causal mask is enough.
+    func prefillRows(
+        _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache?,
+        rotary position: Qwen4ExpRotary
+    ) -> MLXArray? {
+        guard
+            let (queries, pooled, offset, _) = prepare(
+                x, projected: projected, cache: cache, rotary: position)
+        else { return nil }
+        return qwen4ExpSelectBlocks(
+            scores: blockScores(queries: queries, pooled: pooled)[0], first: offset,
+            budget: blockTopK, ratio: compressRatio)
+    }
+
     /// The key positions each query reads, or `nil` when the causal mask is enough.
     func callAsFunction(
         _ x: MLXArray, projected: MLXArray? = nil, cache: Qwen4ExpIndexerKeyCache?,
@@ -749,10 +770,7 @@ private final class Qwen4ExpQSAIndexer: Module {
         else { return nil }
         let blockCount = kvLength / r
 
-        // Per block: the sum over heads of relu(q.k), as one matmul.
-        let blockKeys = expandedDimensions(pooled.asType(.float32), axis: 1).swappedAxes(-1, -2)
-        var scores = matmul(queries.asType(.float32), blockKeys)
-        scores = maximum(scores, 0).sum(axis: 1) / Float(headDim).squareRoot()
+        var scores = blockScores(queries: queries, pooled: pooled)
 
         // Only blocks fully in the query's past.
         let queryPositions = MLXArray(Int32(offset)) + MLXArray.arange(0, S, dtype: .int32)
@@ -962,6 +980,28 @@ private final class Qwen4ExpAttention: Module {
             }
             return outputProjection(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
         }
+        if B == 1, let cache = kvCache as? KVCacheSimple, type(of: cache) == KVCacheSimple.self,
+            Qwen4ExpSparseAttention.supports(
+                heads: heads, kvHeads: kvHeads, dimensions: headDim, dtype: queries.dtype)
+        {
+            let output: MLXArray
+            if let rows = indexer.prefillRows(
+                x, projected: projected?[3], cache: indexerCache, rotary: position)
+            {
+                // Prefill reads only the selected keys, in one kernel, from the cache buffers.
+                _ = cache.update(keys: keys, values: values)
+                output = expandedDimensions(
+                    Qwen4ExpSparseAttention.attention(
+                        queries: queries[0], keys: cache.keys![0], values: cache.values![0],
+                        indices: rows, scale: scale),
+                    axis: 0)
+            } else {
+                output = attentionWithCacheUpdate(
+                    queries: queries, keys: keys, values: values, cache: cache, scale: scale,
+                    mask: mask)
+            }
+            return outputProjection(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+        }
         let selection = indexer(
             x, projected: projected?[3], cache: indexerCache, rotary: position)
         let output: MLXArray
@@ -973,19 +1013,6 @@ private final class Qwen4ExpAttention: Module {
                 queries: queries, keys: takeAlong(cachedKeys, rows, axis: 2),
                 values: takeAlong(cachedValues, rows, axis: 2), scale: scale,
                 mask: .array(expandedDimensions(selection.valid, axis: 1)))
-        } else if let selection, B == 1, let cache = kvCache as? KVCacheSimple,
-            type(of: cache) == KVCacheSimple.self,
-            Qwen4ExpSparseAttention.supports(
-                heads: heads, kvHeads: kvHeads, dimensions: headDim, dtype: queries.dtype)
-        {
-            // Prefill reads only the selected keys, in one kernel, from the cache buffers.
-            _ = cache.update(keys: keys, values: values)
-            output = expandedDimensions(
-                Qwen4ExpSparseAttention.attention(
-                    queries: queries[0], keys: cache.keys![0], values: cache.values![0],
-                    indices: MLX.where(selection.valid, selection.tokens, Int32(-1))[0],
-                    scale: scale),
-                axis: 0)
         } else {
             // The selection is causal and has no padding: it replaces `mask`.
             let keyCount = (kvCache?.offset ?? 0) + S
@@ -1297,6 +1324,34 @@ private final class Qwen4ExpGatedDeltaNet: Module {
         let z = projected[1].reshaped(B, S, numValueHeads, valueHeadDim)
         let b = projected[2]
         let a = projected[3]
+
+        // A prefill, which nothing rolls back.
+        if mask == nil, lengths == nil, !training, capture == nil,
+            qwen4ExpSupportsGatedDeltaPrefill(
+                qkv: mixedQKV, convWeight: conv1d.weight, normWeight: norm.weight,
+                keyHeads: numKeyHeads, valueHeads: numValueHeads, keyHeadDim: keyHeadDim,
+                valueHeadDim: valueHeadDim)
+        {
+            let initial = initialStates(batch: B, dtype: mixedQKV.dtype)
+            let convState = (convState ?? initial.conv).asType(mixedQKV.dtype)
+            let (g, beta) = gatedDeltaGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+            let step = qwen4ExpGatedDeltaPrefill(
+                qkv: mixedQKV, z: projected[1], g: g, beta: beta, convState: convState,
+                convWeight: conv1d.weight,
+                state: (recurrentState ?? initial.recurrent).asType(.float32),
+                normWeight: norm.weight, normEps: norm.eps, sigmoidGate: norm.sigmoidGate,
+                keyHeads: numKeyHeads, valueHeads: numValueHeads, split: checkpoint?.split)
+            if let checkpoint {
+                checkpoint.slots[0] = checkpoint.window(
+                    concatenated([convState, mixedQKV], axis: 1), n: convKernelSize - 1)
+                checkpoint.slots[1] = step.middle
+            }
+            // More rows than the window, so it is the last of them.
+            return (
+                outProj(step.y), keepLast(mixedQKV, n: convKernelSize - 1, lengths: nil),
+                step.state
+            )
+        }
 
         let convState = convState ?? initialStates(batch: B, dtype: x.dtype).conv
         if let mask {
@@ -1675,10 +1730,27 @@ private final class Qwen4ExpGatedResidual: Module {
                 useCombine ? down[0..., lowrank...].reshaped(prefix + [hc]) : nil
             )
         }
-        let normed = hcNorm(hyper)
+        if qwen4ExpSupportsHyperConnectionPrefill(
+            hyper, normWeight: hcNorm.weight, streams: hc)
+        {
+            return mixed(
+                qwen4ExpHyperConnectionPrefillNorm(
+                    hyper, normWeight: hcNorm.weight, eps: hcNorm.eps, streams: hc
+                ).normed)
+        }
+        return mixed(hcNorm(hyper))
+    }
+
+    /// The mixer after its norm.
+    private func mixed(_ normed: MLXArray) -> (mixed: MLXArray, inject: MLXArray?) {
+        let prefix = Array(normed.shape.dropLast())
         let down = inputMixWeightDown(normed)
         let up = inputMixWeightUp(fusions.lowrankGate(down[.ellipsis, ..<lowrank]))
-        let mixed = fusions.mix(up.reshaped(prefix + [hc, d]), normed.reshaped(prefix + [hc, d]))
+        let mixed =
+            qwen4ExpSupportsHyperConnectionPrefill(normed, normWeight: hcNorm.weight, streams: hc)
+                && up.dtype == normed.dtype
+            ? qwen4ExpHyperConnectionPrefillMix(up: up, normed: normed, streams: hc)
+            : fusions.mix(up.reshaped(prefix + [hc, d]), normed.reshaped(prefix + [hc, d]))
         guard useCombine else { return (mixed, nil) }
         return (mixed, blockInjectWeight.map { $0(normed) } ?? down[.ellipsis, lowrank...])
     }
@@ -1701,6 +1773,16 @@ private final class Qwen4ExpGatedResidual: Module {
                 step.hyper, step.mixed.reshaped(prefix + [d]),
                 step.down[0..., lowrank...].reshaped(prefix + [hc])
             )
+        }
+        if x.dtype == hyper.dtype, inject.dtype == hyper.dtype,
+            qwen4ExpSupportsHyperConnectionPrefill(
+                hyper, normWeight: hcNorm.weight, streams: hc)
+        {
+            let step = qwen4ExpHyperConnectionPrefillNorm(
+                hyper, injecting: (x, inject), normWeight: hcNorm.weight, eps: hcNorm.eps,
+                streams: hc)
+            let (mixed, newInject) = mixed(step.normed)
+            return (step.hyper, mixed, newInject)
         }
         let updated = injectResidual(hyper, x, inject)
         let (mixed, newInject) = self(updated)
@@ -1938,6 +2020,17 @@ private final class Qwen4ExpPLELayer: Module {
     @ModuleInfo(key: "norm_conv") var normConv: Qwen4ExpRMSNorm
     @ModuleInfo(key: "conv1d") var conv1d: Conv1d
 
+    /// The rows a kernel's values weigh, then the values, to `silu` of the convolution. mlx has
+    /// a depthwise kernel for a dilation of 1 only and runs this one as a product a channel:
+    /// 7.8 ms for 2048 tokens on an M3 Max against 0.4 ms here, the same bits.
+    private static let dilatedConv = compile(shapeless: true) { (arguments: [MLXArray]) in
+        let half = arguments.count / 2
+        let products = (0 ..< half).map {
+            arguments[$0].asType(.float32) * arguments[half + $0].asType(.float32)
+        }
+        return [silu(products.dropFirst().reduce(products[0], +).asType(arguments[0].dtype))]
+    }
+
     init(_ args: Qwen4ExpTextConfiguration, pleLayerIndex: Int) {
         d = args.hiddenSize
         hc = args.hcCount
@@ -1974,7 +2067,14 @@ private final class Qwen4ExpPLELayer: Module {
             checkpoint.slots[2] = checkpoint.window(full, n: n)
         }
         capture?.windows.append(.init(slot: 2, input: full, length: n))
-        return silu(conv1d(full))
+        let kernel = conv1d.weight.dim(1)
+        let dilation = conv1d.dilation
+        guard conv1d.bias == nil, conv1d.stride == 1, conv1d.padding == 0,
+            conv1d.weight.dim(2) == 1, n == (kernel - 1) * dilation
+        else { return silu(conv1d(full)) }
+        return Self.dilatedConv(
+            (0 ..< kernel).map { full[0..., ($0 * dilation) ..< ($0 * dilation + x.dim(1)), 0...] }
+                + (0 ..< kernel).map { conv1d.weight[0..., $0, 0] })[0]
     }
 
     func callAsFunction(
@@ -2078,6 +2178,8 @@ private final class Qwen4ExpDecoderLayer: Module {
             }
         }
         var h = h
+        let y: MLXArray
+        let attnInject: MLXArray
         if isLinear {
             let cache = cache.map { cache -> ArraysCache in
                 guard let arrays = cache as? ArraysCache else {
@@ -2106,11 +2208,9 @@ private final class Qwen4ExpDecoderLayer: Module {
             // A DFlash drafter reads this: the attention-stage input, after the PLE.
             let (x, inject) = attnHyperConnection(h)
             tap?(x)
-            h = attnHyperConnection.injectResidual(
-                h,
-                linearAttn!(
-                    x, mask: convMask, cache: cache, checkpoint: checkpoint, capture: capture),
-                inject!)
+            y = linearAttn!(
+                x, mask: convMask, cache: cache, checkpoint: checkpoint, capture: capture)
+            attnInject = inject!
         } else {
             let cache = cache.map { cache -> CacheList in
                 guard let list = cache as? CacheList else {
@@ -2121,11 +2221,13 @@ private final class Qwen4ExpDecoderLayer: Module {
             }
             let (x, inject) = attnHyperConnection(h)
             tap?(x)
-            h = attnHyperConnection.injectResidual(
-                h, selfAttn!(x, mask: mask, cache: cache, rotary: rotary), inject!)
+            y = selfAttn!(x, mask: mask, cache: cache, rotary: rotary)
+            attnInject = inject!
         }
 
-        let (x, inject) = mlpHyperConnection(h)
+        let x: MLXArray
+        let inject: MLXArray?
+        (h, x, inject) = mlpHyperConnection.injectAndMix(h, y, attnInject)
         // One row outside the layer traces takes the compiled MoE block.
         if x.size == x.dim(-1) {
             return mlpHyperConnection.injectResidual(h, mlp(x), inject!)

@@ -321,10 +321,12 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
                 grid: (heads * headDim, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[heads * headDim]], outputDTypes: [.bfloat16])[0]
             let out = kernel(
-                [queries, keys, values, queryGate, MLXArray([scale]), MLXArray(Int32(n))],
+                [
+                    queries, keys, values, queryGate, MLXArray([scale]), MLXArray(Int32(n)),
+                    MLXArray(Int32(capacity)),
+                ],
                 template: [
                     ("T", DType.bfloat16), ("D", headDim), ("GQA", heads / kvHeads),
-                    ("CAP", capacity),
                 ],
                 grid: (heads * 1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[heads * headDim]], outputDTypes: [.bfloat16])[0]
@@ -371,11 +373,11 @@ final class Qwen4ExpMetalDecoderTests: XCTestCase {
             let outputs = kernel(
                 [
                     queryGate, key, value, indexerKey, queryWeight, keyWeight, params,
-                    MLXArray(Int32(position)),
+                    MLXArray(Int32(position)), MLXArray(Int32(capacity)),
                 ],
                 template: [
                     ("T", DType.bfloat16), ("H", heads), ("KVH", kvHeads), ("D", headDim),
-                    ("HALF", rotary / 2), ("IDK", indexerDim), ("CAP", capacity),
+                    ("HALF", rotary / 2), ("IDK", indexerDim),
                 ],
                 grid: ((heads + kvHeads) * headDim / 4, 1, 1), threadGroup: (headDim / 4, 1, 1),
                 outputShapes: [

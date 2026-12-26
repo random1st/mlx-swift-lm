@@ -2127,6 +2127,15 @@ public class MambaCache: ArraysCache {
         speculativeCheckpoint = nil
     }
 
+    /// A copy of the cache as it stood at its checkpoint, which this one keeps; nil without
+    /// a checkpoint.
+    package func copyAtSpeculativeCheckpoint() -> MambaCache? {
+        guard let speculativeCheckpoint, let new = copy() as? MambaCache else { return nil }
+        new.speculativeCheckpoint = speculativeCheckpoint
+        new.restoreSpeculativeCheckpoint()
+        return new
+    }
+
     public override func copy() -> any KVCache {
         let new = MambaCache()
         copyContents(to: new)

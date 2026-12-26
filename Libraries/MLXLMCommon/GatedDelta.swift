@@ -373,6 +373,14 @@ private func fastGatedDelta(
 
 // MARK: - Public API
 
+/// The decay `exp(-exp(aLog) * softplus(a + dtBias))` and the update rate `sigmoid(b)` of each
+/// value head, in float32.
+func gatedDeltaGates(a: MLXArray, b: MLXArray, aLog: MLXArray, dtBias: MLXArray)
+    -> (g: MLXArray, beta: MLXArray)
+{
+    (computeGatedDeltaG(aLog, a, dtBias), sigmoid(b).asType(.float32))
+}
+
 public func gatedDeltaUpdate(
     q: MLXArray,
     k: MLXArray,
@@ -385,8 +393,7 @@ public func gatedDeltaUpdate(
     mask: MLXArray? = nil,
     useKernel: Bool = true
 ) -> (MLXArray, MLXArray) {
-    let beta = sigmoid(b).asType(.float32)
-    let g = computeGatedDeltaG(aLog, a, dtBias)
+    let (g, beta) = gatedDeltaGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
 
     let B = q.dim(0)
     let Dk = q.dim(3)

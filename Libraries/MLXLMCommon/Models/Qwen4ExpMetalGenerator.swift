@@ -38,6 +38,7 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
     var draftForTesting: ((_ drafted: Int, _ index: Int) -> Int)?
     private var decoder: Qwen4ExpMetalDecoder?
     private var weightBuffers = [ObjectIdentifier: Qwen4ExpMetalSlice]()
+    private var weightResidency: Qwen4ExpMetalResidency?
     private(set) var decoderBuildsForTesting = 0
     var onDrainedFailureForTesting: (() -> Void)?
     private let lock = NSRecursiveLock()
@@ -222,7 +223,17 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
         } else {
             decoder = nil
             weightBuffers.removeAll()
+            weightResidency = nil
         }
+    }
+
+    /// Build the decoder for contexts of up to `tokens` tokens now, so the first request does
+    /// not wait for it. A failure is left to that request.
+    public func prepare(tokens: Int = 8192) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !generating, decoder == nil else { return }
+        _ = try? decoder(capacity: tokens, pair: true)
     }
 
     /// Whether the generator has an MTP head it drafts with.
@@ -280,6 +291,147 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
         tokens: [Int], cache: [KVCache], draft: Qwen4ExpDraftState?,
         prefill: PrefillParameters = .init()
     ) throws -> Bool {
+        try reading(tokens: tokens, cache: cache, draft: draft) { ids, state, read in
+            // As `LLMModel.prepareInChunks` and the iterator's step after it.
+            let total = tokens.count
+            let stepSize = prefill.resolvedStepSize()
+            var processed = 0
+            if total > stepSize {
+                processed = try prefill.forEachChunk(
+                    total: total, reserving: prefill.chunking == .remainder ? stepSize : 1
+                ) { range in
+                    read(range, nil)
+                    asyncEval(cache, state?.cache ?? [], state?.pending.map { [$0] } ?? [])
+                }
+                if processed > 0 { eval(cache) }
+            }
+            read(processed ..< total, nil)
+            eval(cache, state?.cache ?? [], state?.pending.map { [$0] } ?? [])
+            prefill.progress?(total, total)
+        }
+    }
+
+    /// The caches as they stood after some of the tokens a prefill read: the target's and,
+    /// when the draft state followed them there, the head's.
+    public struct PrefillCheckpoint {
+        /// How many of the tokens given to the prefill the caches hold.
+        public let count: Int
+        public let cache: [KVCache]
+        public let draft: Qwen4ExpDraftState?
+    }
+
+    /// Read `tokens` into `cache` and `draft` as ``prefill(tokens:cache:draft:prefill:)``
+    /// does, handing `onCheckpoint` the caches as they stood after each of `checkpoints`
+    /// tokens.
+    ///
+    /// The linear layers' state cannot be rewound, so the caches at a boundary used to cost
+    /// a prefill that stopped there, and the few tokens past it a forward of their own: 25
+    /// ms for 3 tokens on Qwen4-35B-A3B, where 500 take 400. Here the forward that crosses a
+    /// boundary keeps the state there, and the attention caches are trimmed back to it.
+    /// The recurrence runs in two parts there, which rounds as two chunks do.
+    /// Chunks are evened out over all the tokens, and only a chunk with two boundaries
+    /// inside is split between them.
+    ///
+    /// - Parameter checkpoints: token counts from 1 to `tokens.count`; others are ignored.
+    /// - Parameter onCheckpoint: called in the order of the counts, each as soon as its
+    ///   chunk is evaluated. The caches it gets are its own to keep.
+    /// - Parameter isCancelled: asked before each chunk; a cancelled prefill throws
+    ///   `CancellationError` with the chunks read so far in `cache` and `draft`.
+    /// - Returns: as ``prefill(tokens:cache:draft:prefill:)``.
+    @discardableResult
+    public func prefill(
+        tokens: [Int], cache: [KVCache], draft: Qwen4ExpDraftState?, checkpoints: [Int],
+        stepSize: Int, isCancelled: () -> Bool = { false },
+        onCheckpoint: (PrefillCheckpoint) -> Void
+    ) throws -> Bool {
+        try reading(tokens: tokens, cache: cache, draft: draft) { ids, state, read in
+            for chunk in Self.chunks(
+                total: tokens.count, stepSize: stepSize, checkpoints: checkpoints)
+            {
+                if isCancelled() { throw CancellationError() }
+                autoreleasepool {
+                    let after = chunk.checkpoint.map { $0 - chunk.range.lowerBound }
+                    let streams = read(chunk.range, after)
+                    eval(cache, state?.cache ?? [], state?.pending.map { [$0] } ?? [])
+                    if let after, let count = chunk.checkpoint {
+                        let past = chunk.range.count - after
+                        onCheckpoint(
+                            PrefillCheckpoint(
+                                count: count, cache: Self.caches(cache, before: past),
+                                draft: state.map {
+                                    Qwen4ExpDraftState(
+                                        // No rows are a new cache, not rows of no tokens.
+                                        cache: $0.rows > past
+                                            ? Self.caches($0.cache, before: past)
+                                            : drafter!.newCache(),
+                                        pending: contiguous(
+                                            streams[0..., (after - 1) ..< after, 0...]),
+                                        policy: $0.policy)
+                                }))
+                        for case let layer as MambaCache in cache {
+                            layer.discardSpeculativeCheckpoint()
+                        }
+                    }
+                    // Between chunks, as `PrefillParameters.forEachChunk`: the caches outgrow the
+                    // buffers. After the last one the reply reuses them.
+                    if chunk.range.upperBound < tokens.count { Memory.clearCache() }
+                }
+            }
+        }
+    }
+
+    /// The chunks of a prefill of `total` tokens, at most `stepSize` long and evened out,
+    /// each with the one boundary of `checkpoints` it keeps the caches at. A chunk with
+    /// more of them inside ends at each but the last.
+    static func chunks(total: Int, stepSize: Int, checkpoints: [Int])
+        -> [(range: Range<Int>, checkpoint: Int?)]
+    {
+        guard total > 0 else { return [] }
+        let count = (total + max(stepSize, 1) - 1) / max(stepSize, 1)
+        let length = (total + count - 1) / count
+        let boundaries = Set(checkpoints).sorted()
+        var chunks = [(range: Range<Int>, checkpoint: Int?)]()
+        var start = 0
+        while start < total {
+            let end = min((start / length + 1) * length, total)
+            let inside = boundaries.filter { $0 > start && $0 <= end }
+            for boundary in inside.dropLast() {
+                chunks.append((start ..< boundary, boundary))
+                start = boundary
+            }
+            chunks.append((start ..< end, inside.last))
+            start = end
+        }
+        return chunks
+    }
+
+    /// Copies of `caches` without their last `count` tokens: the recurrent ones as they
+    /// stood at their checkpoint.
+    private static func caches(_ caches: [KVCache], before count: Int) -> [KVCache] {
+        caches.map { cache in
+            if let recurrent = cache as? MambaCache {
+                guard count > 0 else { return recurrent.copy() }
+                guard let copy = recurrent.copyAtSpeculativeCheckpoint() else {
+                    preconditionFailure("qwen4_exp prefill: a linear layer kept no checkpoint")
+                }
+                return copy
+            }
+            let copy = cache.copy()
+            if count > 0 { trimPromptCache([copy], numTokens: count) }
+            return copy
+        }
+    }
+
+    /// Run `body` with the tokens, the draft state if it continues `cache`, and what reads
+    /// a range of them into both, keeping the linear layers' state after some of its tokens,
+    /// and returns the range's streams.
+    private func reading(
+        tokens: [Int], cache: [KVCache], draft: Qwen4ExpDraftState?,
+        _ body: (
+            _ ids: MLXArray, _ state: Qwen4ExpDraftState?,
+            _ read: (Range<Int>, _ checkpointAfter: Int?) -> MLXArray
+        ) throws -> Void
+    ) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !generating else { throw Qwen4ExpMetalDecoderError.concurrentGeneration }
@@ -295,6 +447,7 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
             if clearOnExit {
                 decoder = nil
                 weightBuffers.removeAll()
+                weightResidency = nil
                 clearOnExit = false
             }
         }
@@ -317,10 +470,12 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
         }
         guard total > 0 else { return state != nil }
         let ids = MLXArray(tokens.map { Int32($0) }).reshaped(1, total)
-        func read(_ range: Range<Int>) {
+        @discardableResult
+        func read(_ range: Range<Int>, _ checkpointAfter: Int?) -> MLXArray {
             let chunk = ids[0..., range]
-            let streams = model.forward(chunk, cache: cache).streams
-            guard let state, let drafter else { return }
+            let streams = model.forward(chunk, cache: cache, checkpointAfter: checkpointAfter)
+                .streams
+            guard let state, let drafter else { return streams }
             // A row for each token but the chunk's last, whose row waits for the next one.
             let last = range.count - 1
             if let pending = state.pending {
@@ -335,22 +490,9 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
                     cache: state.cache)
             }
             state.pending = streams[0..., last..., 0...]
+            return streams
         }
-        // As `LLMModel.prepareInChunks` and the iterator's step after it.
-        let stepSize = prefill.resolvedStepSize()
-        var processed = 0
-        if total > stepSize {
-            processed = try prefill.forEachChunk(
-                total: total, reserving: prefill.chunking == .remainder ? stepSize : 1
-            ) { range in
-                read(range)
-                asyncEval(cache, state?.cache ?? [], state?.pending.map { [$0] } ?? [])
-            }
-            if processed > 0 { eval(cache) }
-        }
-        read(processed ..< total)
-        eval(cache, state?.cache ?? [], state?.pending.map { [$0] } ?? [])
-        prefill.progress?(total, total)
+        try body(ids, state, read)
         return state != nil
     }
 
@@ -463,6 +605,7 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
             if clearOnExit {
                 decoder = nil
                 weightBuffers.removeAll()
+                weightResidency = nil
                 clearOnExit = false
             } else if failed {
                 // In-flight commands have drained; evict so a nonzero arrival counter cannot survive.
@@ -777,9 +920,10 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
     ///
     /// A decoder is built with twice the room asked for, up to `spareRoom` tokens more. An
     /// agent's context grows by a tool result each request, so sizing to the need alone
-    /// built a new decoder every `capacityBlock` tokens of context, and a build is seconds:
-    /// 4.7 s on an M3 Max, three times in an eleven-request task. A spare block only moved
-    /// the builds. Room is memory, about 110 MB a thousand tokens on Qwen4-35B-A3B, so the
+    /// built a new decoder every `capacityBlock` tokens of context: three times in an
+    /// eleven-request task, 4.7 s each on an M3 Max while the room was compiled into the
+    /// kernels. It is a runtime argument now and the kernels are kept, but a build still
+    /// allocates and copies the state. A spare block only moved the builds. Room is memory, about 110 MB a thousand tokens on Qwen4-35B-A3B, so the
     /// spare is bounded: doubling without a bound asked for 14 GB at a 60k-token context,
     /// and a buffer that cannot be allocated fails the request.
     ///
@@ -796,9 +940,10 @@ public final class Qwen4ExpMetalGreedyDecoder: @unchecked Sendable {
         let built = try Qwen4ExpMetalDecoder(
             dimensions: dimensions, layers: layers, head: head, draft: draftWeights,
             capacity: (capacity + block - 1) / block * block, pair: pair,
-            weightBuffers: weightBuffers)
+            weightBuffers: weightBuffers, weightResidency: weightResidency)
         decoderBuildsForTesting += 1
         weightBuffers = built.weightBuffers
+        weightResidency = built.weightResidency
         decoder = built
         return built
     }

@@ -1,8 +1,10 @@
 // Copyright © 2026 Apple Inc.
 //
 // Port of the fused sparse prefill attention of mlx-lm (mlx_lm/kernels/sparse_attention.py,
-// ml-explore/mlx-lm 9e1accb7), the GQA layout that Qwen4 QSA uses. The Metal source is
-// unchanged, so both runtimes compute the same thing.
+// ml-explore/mlx-lm 9e1accb7), the GQA layout that Qwen4 QSA uses. The Metal source differs in
+// one thing: its tiles are 16 heads high, of which a kv head read by 8 used half, so the
+// simdgroup_matrix variant takes tiles of 8 there (`HEAD_ROWS`, the heads of a lane). Both
+// heights compute the same thing.
 
 import Foundation
 import MLX
@@ -45,9 +47,10 @@ package enum Qwen4ExpSparseAttention {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels = [String: MLXFast.MLXFastKernel]()
 
-    private static func kernel(_ variant: Variant) -> MLXFast.MLXFastKernel {
-        lock.withLock {
-            if let kernel = kernels[variant.name] { return kernel }
+    private static func kernel(_ variant: Variant, headRows: Int) -> MLXFast.MLXFastKernel {
+        let name = "\(variant.name)_\(headRows)"
+        return lock.withLock {
+            if let kernel = kernels[name] { return kernel }
             func unroll(_ count: Int) -> String {
                 #"_Pragma("clang loop unroll_count(\#(count))")"#
             }
@@ -56,11 +59,11 @@ package enum Qwen4ExpSparseAttention {
                 .replacingOccurrences(of: "QK_UNROLL", with: unroll(variant.qkUnroll))
                 .replacingOccurrences(of: "PV_UNROLL", with: unroll(variant.pvUnroll))
             let kernel = MLXFast.metalKernel(
-                name: "sparse_gqa_\(variant.name)_u\(variant.qkUnroll)_\(variant.pvUnroll)",
+                name: "sparse_gqa_\(name)_u\(variant.qkUnroll)_\(variant.pvUnroll)",
                 inputNames: ["q", "q_pe", "kv", "k_pe", "v", "idx", "scale"],
                 outputNames: ["out"], source: source,
-                header: sharedHeader + "\n" + variant.header + "\n")
-            kernels[variant.name] = kernel
+                header: "#define HEAD_ROWS \(headRows)\n" + sharedHeader + "\n" + variant.header + "\n")
+            kernels[name] = kernel
             return kernel
         }
     }
@@ -106,7 +109,9 @@ package enum Qwen4ExpSparseAttention {
             indices = concatenated(
                 [indices, MLXArray.full([length, pad], values: MLXArray(Int32(-1)))], axis: -1)
         }
-        return kernel(variant)(
+        // The tensor ops take 16 rows at a time.
+        let headRows = group <= 8 && variant.name == simdgroupMatrix.name ? 1 : 2
+        return kernel(variant, headRows: headRows)(
             [
                 queries, unused, keys.reshaped(-1, dimensions), unused,
                 values.reshaped(-1, dimensions), indices, MLXArray([scale]),
@@ -146,13 +151,13 @@ private let sharedHeader = #"""
     }
 
     // The lane's part of a 16 x COLS float32 tile (the scores s or the output o) whose rows are
-    // the threadgroup's heads (G used, the others padding). Each lane holds 2 rows and
-    // COLS / 4 columns of it:
-    // lane row r < 2 is head fm + 8 * r and lane column c < kCols is value c % F::kCols of
+    // the threadgroup's heads (G used, the others padding). Each lane holds HEAD_ROWS rows, 2 or
+    // 1 for a tile of 8, and COLS / 4 columns of it:
+    // lane row r < HEAD_ROWS is head fm + 8 * r and lane column c < kCols is value c % F::kCols of
     // fragment column c / F::kCols.
     template <typename F, short COLS>
     struct SmlaTile {
-      SMLA_CONST short kM = 16 / F::kSize;  // fragments along the heads
+      SMLA_CONST short kM = 8 * HEAD_ROWS / F::kSize;  // fragments along the heads
       SMLA_CONST short kN = COLS / F::kSize;  // fragments along the columns
       SMLA_CONST short kCols = COLS / 4;  // columns per lane
 
@@ -179,12 +184,12 @@ private let sharedHeader = #"""
     template <typename F, typename T>
     METAL_FUNC void smla_score_step(
         thread SmlaTile<F, 32>& s,
-        const thread metal::array<const device T*, 2>& q,
+        const thread metal::array<const device T*, HEAD_ROWS>& q,
         const thread metal::array<const device T*, F::kKeys>& k,
         int c) {
-      vec<T, F::kQVals> qv[2];
+      vec<T, F::kQVals> qv[HEAD_ROWS];
       vec<T, F::kKVals> kv[F::kKeys];
-      SMLA_UNROLL for (short i = 0; i < 2; i++) {
+      SMLA_UNROLL for (short i = 0; i < HEAD_ROWS; i++) {
         SMLA_UNROLL for (short j = 0; j < F::kQVals; j++) qv[i][j] = q[i][c + j];
       }
       SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
@@ -345,16 +350,16 @@ private let simdgroupMatrixHeader = #"""
       template <typename T>
       METAL_FUNC static void score(
           thread SmlaTile<SmlaFrag, 32>& s,
-          const thread vec<T, 2> (&q)[2],
+          const thread vec<T, 2> (&q)[HEAD_ROWS],
           const thread vec<T, 1> (&k)[8]) {
         // Fragments: a[i] is heads 8i .. 8i + 7, b[n] picks 8n .. 8n + 7 (two per lane).
-        frag<float> a[2], b[4];
-        SMLA_UNROLL for (short i = 0; i < 2; i++) a[i] = frag<float>(q[i]);
+        frag<float> a[HEAD_ROWS], b[4];
+        SMLA_UNROLL for (short i = 0; i < HEAD_ROWS; i++) a[i] = frag<float>(q[i]);
         SMLA_UNROLL for (short n = 0; n < 4; n++) {
           b[n] = frag<float>(float(k[2 * n][0]), float(k[2 * n + 1][0]));
         }
         // One product per (head fragment i, pick fragment n).
-        SMLA_UNROLL for (short i = 0; i < 2; i++) {
+        SMLA_UNROLL for (short i = 0; i < HEAD_ROWS; i++) {
           SMLA_UNROLL for (short n = 0; n < 4; n++) mma(s.f[i][n], a[i], b[n]);
         }
       }
@@ -366,14 +371,14 @@ private let simdgroupMatrixHeader = #"""
       //   v:  the 8 picks' rows of the latent cache, 32 columns as 4 fragments.
       template <typename T, short N>
       METAL_FUNC static void accumulate(
-          thread frag<float> (&o)[2][N],
+          thread frag<float> (&o)[HEAD_ROWS][N],
           short n0,
-          const thread frag<float> (&p)[2],
+          const thread frag<float> (&p)[HEAD_ROWS],
           const thread frag<T> (&v)[4]) {
         // One product per (latent fragment n, head fragment i).
         SMLA_UNROLL for (short n = 0; n < 4; n++) {
           const frag<float> b = frag<float>(v[n]);
-          SMLA_UNROLL for (short i = 0; i < 2; i++) mma(o[i][n0 + n], p[i], b);
+          SMLA_UNROLL for (short i = 0; i < HEAD_ROWS; i++) mma(o[i][n0 + n], p[i], b);
         }
       }
     };
@@ -381,7 +386,7 @@ private let simdgroupMatrixHeader = #"""
 
 // Inputs: q [H, L, R], q_pe [H, L, RP], kv [KVH * N, R], k_pe [KVH * N, RP], v [KVH * N, R],
 // idx [L, TOPK] (entries outside [0, N) are skipped), scale [1]. Output: out [H, L, R].
-// Each group of G heads (the tile rows; rows G .. 15 are not used) reads one kv head of N
+// Each group of G heads (the tile rows; rows from G on are not used) reads one kv head of N
 // rows. The values are the rows of v if SEPV, else the rows of kv (MLA). RP is 0 without a
 // rope part. The latent part of Q.K^T is unrolled by QK_UNROLL (full unrolling hoists all its
 // loads and spills), the P.V key loop by PV_UNROLL.
@@ -409,8 +414,8 @@ private let kernelSource = #"""
       const long kvh = long((tgid % nhg) * KVH / nhg) * N;
       const device T* vh = (SEPV ? v : kv) + kvh * R;
 
-      metal::array<const device T*, 2> qrow, prow;
-      SMLA_UNROLL for (short i = 0; i < 2; i++) {
+      metal::array<const device T*, HEAD_ROWS> qrow, prow;
+      SMLA_UNROLL for (short i = 0; i < HEAD_ROWS; i++) {
         const short hr = fm + 8 * i;
         const long row = (long)(h0 + (hr < G ? hr : 0)) * L + qi;
         qrow[i] = q + row * R + F::q_offset(fn);
@@ -425,7 +430,7 @@ private let kernelSource = #"""
       }
       float2 m = float2(-FLT_MAX);
       float2 l = 0;
-      threadgroup float pbuf[BLK * 16];
+      threadgroup float pbuf[BLK * 8 * HEAD_ROWS];
       threadgroup float2 mbuf[WN * 32];
       threadgroup float2 lbuf[WN * 32];
       const device int* ip = idx + (long)qi * TOPK;
@@ -458,7 +463,7 @@ private let kernelSource = #"""
           valid[c] = uint(ip[k0 + ScoreTile::col(c, fn)]) < N;
         }
         float2 rmax = float2(-FLT_MAX);
-        SMLA_UNROLL for (short r = 0; r < 2; r++) {
+        SMLA_UNROLL for (short r = 0; r < HEAD_ROWS; r++) {
           SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) {
             s.at(r, c) = valid[c] ? s.at(r, c) * sl2 : -FLT_MAX;
             rmax[r] = max(rmax[r], s.at(r, c));
@@ -473,7 +478,7 @@ private let kernelSource = #"""
         const float2 fac = float2(fast::exp2(m[0] - mn[0]), fast::exp2(m[1] - mn[1]));
         m = mn;
         float2 rs = 0;
-        SMLA_UNROLL for (short r = 0; r < 2; r++) {
+        SMLA_UNROLL for (short r = 0; r < HEAD_ROWS; r++) {
           SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) {
             const float p = valid[c] ? fast::exp2(s.at(r, c) - mn[r]) : 0.f;
             s.at(r, c) = p;
@@ -493,7 +498,7 @@ private let kernelSource = #"""
         float2 rsum = 0;
         SMLA_UNROLL for (short w = 0; w < WN; w++) rsum += lbuf[w * 32 + lane];
         l = l * fac + rsum;
-        SMLA_UNROLL for (short r = 0; r < 2; r++) {
+        SMLA_UNROLL for (short r = 0; r < HEAD_ROWS; r++) {
           SMLA_UNROLL for (short c = 0; c < OutTile::kCols; c++) o.at(r, c) *= fac[r];
         }
 
@@ -520,7 +525,7 @@ private let kernelSource = #"""
         }
       }
 
-      SMLA_UNROLL for (short r = 0; r < 2; r++) {
+      SMLA_UNROLL for (short r = 0; r < HEAD_ROWS; r++) {
         if (fm + 8 * r >= G) {
           continue;
         }

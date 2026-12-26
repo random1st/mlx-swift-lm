@@ -601,6 +601,136 @@ final class Qwen4ExpMetalDraftTests: XCTestCase {
         }
     }
 
+    func testPrefillChunksKeepOneBoundaryEach() {
+        func chunks(_ total: Int, _ step: Int, _ checkpoints: [Int]) -> [String] {
+            Qwen4ExpMetalGreedyDecoder.chunks(
+                total: total, stepSize: step, checkpoints: checkpoints
+            ).map { "\($0.range)\($0.checkpoint.map { "@\($0)" } ?? "")" }
+        }
+        XCTAssertEqual(chunks(0, 8, [1]), [])
+        XCTAssertEqual(chunks(5, 8, []), ["0..<5"])
+        XCTAssertEqual(chunks(20, 8, []), ["0..<7", "7..<14", "14..<20"])
+        XCTAssertEqual(chunks(20, 8, [17, 3]), ["0..<7@3", "7..<14", "14..<20@17"])
+        // Two in one chunk split it; one at its end needs no split; none outside counts.
+        XCTAssertEqual(chunks(20, 40, [6, 17, 17]), ["0..<6@6", "6..<20@17"])
+        XCTAssertEqual(chunks(20, 40, [-1, 0, 20, 21]), ["0..<20@20"])
+        XCTAssertEqual(chunks(20, 10, [4, 10, 12]), ["0..<4@4", "4..<10@10", "10..<20@12"])
+    }
+
+    /// The caches a prefill hands over at a boundary are those of a prefill that stopped
+    /// there, up to the rounding of other batch sizes, and the head's state with them: both
+    /// are read on and decoded from.
+    func testPrefillCheckpointsMatchStoppingThere() throws {
+        let model = try Qwen4ExpMetalDecoderTests.model()
+        let generator = try XCTUnwrap(
+            Qwen4ExpMetalGreedyDecoder(model: model, head: try Self.draftingHead()))
+        let tokens = (0 ..< 40).map { ($0 * 577 + 11) % 4096 }
+
+        // The states up to the second layer hold what rounding does to a product. After that a
+        // rounded router logit can pick another of these random experts: two prefills that
+        // stop at different tokens differ by up to 0.16 there.
+        func assertClose(_ a: [MLXArray], _ b: [MLXArray], _ name: String) {
+            XCTAssertEqual(a.map(\.shape), b.map(\.shape), name)
+            XCTAssertEqual(a.map(\.dtype), b.map(\.dtype), name)
+            guard a.map(\.shape) == b.map(\.shape) else { return }
+            for (index, (x, y)) in zip(a, b).enumerated() {
+                let (x, y) = (x.asType(.float32), y.asType(.float32))
+                let scale = max(abs(y).max().item(Float.self), 1e-6)
+                XCTAssertLessThan(
+                    abs(x - y).max().item(Float.self) / scale, index < 6 ? 2e-2 : 0.25, "\(name), array \(index)")
+            }
+        }
+        func reply(_ cache: [KVCache], _ state: Qwen4ExpDraftState, from count: Int) throws
+            -> [Int]
+        {
+            var got = [Int]()
+            let last = tokens.count - 1
+            if count < last {
+                XCTAssertTrue(
+                    try generator.prefill(
+                        tokens: Array(tokens[count ..< last]), cache: cache, draft: state))
+            }
+            _ = try XCTUnwrap(
+                generator.generate(
+                    cache: cache, token: tokens[last], context: nil, draft: state, maxTokens: 12
+                ) {
+                    got.append($0)
+                    return true
+                })
+            return got
+        }
+
+        for (step, boundaries) in [
+            (64, [36]), (64, [1]), (64, [12, 36]), (16, [15, 30, 36]), (6, [3, 20, 36]),
+            (64, [39]),
+        ] {
+            let name = "step \(step) at \(boundaries)"
+            let cache = try model.newCache(parameters: nil)
+            let state = try XCTUnwrap(generator.makeDraftState())
+            var kept = [Qwen4ExpMetalGreedyDecoder.PrefillCheckpoint]()
+            XCTAssertTrue(
+                try generator.prefill(
+                    tokens: Array(tokens.dropLast()), cache: cache, draft: state,
+                    checkpoints: boundaries, stepSize: step
+                ) { kept.append($0) }, name)
+            XCTAssertEqual(kept.map(\.count), boundaries, name)
+            XCTAssertEqual(state.rows, tokens.count - 2, name)
+
+            // The same chunks without boundaries.
+            let plain = try model.newCache(parameters: nil)
+            var start = 0
+            for chunk in Qwen4ExpMetalGreedyDecoder.chunks(
+                total: tokens.count - 1, stepSize: step, checkpoints: boundaries)
+            {
+                try generator.prefill(
+                    tokens: Array(tokens[chunk.range]), cache: plain, draft: nil,
+                    prefill: PrefillParameters(stepSize: 1 << 20))
+                start = chunk.range.upperBound
+            }
+            XCTAssertEqual(start, tokens.count - 1, name)
+            assertClose(cache.flatMap(\.state), plain.flatMap(\.state), name)
+
+            for checkpoint in kept {
+                let stopped = try model.newCache(parameters: nil)
+                let stoppedState = try XCTUnwrap(generator.makeDraftState())
+                XCTAssertTrue(
+                    try generator.prefill(
+                        tokens: Array(tokens[..<checkpoint.count]), cache: stopped,
+                        draft: stoppedState), name)
+                let draft = try XCTUnwrap(checkpoint.draft, name)
+                XCTAssertEqual(draft.rows, checkpoint.count - 1, name)
+                assertClose(
+                    checkpoint.cache.flatMap(\.state) + draft.cache.flatMap(\.state)
+                        + [try XCTUnwrap(draft.pending)],
+                    stopped.flatMap(\.state) + stoppedState.cache.flatMap(\.state)
+                        + [try XCTUnwrap(stoppedState.pending)], "\(name), \(checkpoint.count)")
+                // The first tokens only: with random weights the rounding decides the rest,
+                // and prefills that stopped at 15, 30 and 36 part from the fourth token on.
+                let replies = (
+                    try reply(checkpoint.cache, draft, from: checkpoint.count),
+                    try reply(stopped, stoppedState, from: checkpoint.count)
+                )
+                XCTAssertEqual(replies.0.count, 12, "\(name), \(checkpoint.count)")
+                XCTAssertEqual(
+                    replies.0.prefix(3), replies.1.prefix(3), "\(name), \(checkpoint.count)")
+            }
+        }
+
+        // Cancelled between chunks: what was read stays, and the state follows it.
+        let cache = try model.newCache(parameters: nil)
+        let state = try XCTUnwrap(generator.makeDraftState())
+        var asked = 0
+        XCTAssertThrowsError(
+            try generator.prefill(
+                tokens: tokens, cache: cache, draft: state, checkpoints: [], stepSize: 10,
+                isCancelled: {
+                    asked += 1
+                    return asked > 2
+                }) { _ in }
+        ) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(state.rows, 19)
+    }
+
     /// The head's state after a generation whose rounds kept some second tokens and dropped
     /// others, from drafts and from the context, ended by the limit or by the caller, with
     /// a decoder that grows or not: a row for each token of the target's caches but the
